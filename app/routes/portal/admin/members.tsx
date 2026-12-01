@@ -145,7 +145,7 @@ export async function action({ request }: ActionFunctionArgs) {
 
   if (intent === "updateRole") {
     const role = String(formData.get("role") ?? "");
-    if (!["ADMIN", "CELL_LEADER", "USHER", "MEMBER", "ATTENDEE"].includes(role)) {
+    if (!["ADMIN", "CELL_LEADER", "USHER", "MEMBER", "ATTENDEE", "YOUNG"].includes(role)) {
       return { error: "Invalid role." };
     }
     await db.user.update({ where: { id: userId }, data: { role } });
@@ -312,6 +312,7 @@ export async function action({ request }: ActionFunctionArgs) {
 const ROLE_OPTIONS = [
   { value: "MEMBER", label: "Member" },
   { value: "ATTENDEE", label: "Attendee" },
+  { value: "YOUNG", label: "Young" },
   { value: "CELL_LEADER", label: "Cell Leader" },
   { value: "USHER", label: "Usher" },
   { value: "ADMIN", label: "Admin" },

@@ -116,6 +116,10 @@ const ROLE_LABELS: Record<string, { label: string; className: string }> = {
     label: "Attendee",
     className: "bg-gray-100 text-gray-600 border-gray-200",
   },
+  YOUNG: {
+    label: "Young",
+    className: "bg-purple-100 text-purple-800 border-purple-200",
+  },
 };
 
 function RoleBadge({ role }: { role: string }) {

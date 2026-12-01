@@ -34,28 +34,37 @@ export async function loader({ request }: { request: Request }) {
     where: {
       isActive: true,
       ...(user.role === "CELL_LEADER" ? { cellGroupId: user.cellGroupId ?? "__no_group__" } : {}),
-      ...(user.role === "ADMIN" ? {
-        OR: [
-          { linkedUserId: null },
-          { linkedUser: { is: { role: { in: ["MEMBER", "ATTENDEE"] } } } },
-        ],
-      } : {}),
     },
-    select: { id: true, firstName: true, lastName: true, category: true, cellGroupId: true },
+    select: {
+      id: true, firstName: true, lastName: true, category: true, cellGroupId: true,
+      cellGroup: { select: { name: true, leaderId: true } },
+    },
     orderBy: [{ lastName: "asc" }, { firstName: "asc" }],
   });
   const records = await db.attendance.findMany({
     where: { attendeeProfileId: { in: attendees.map(({ id }) => id) }, type: parsed.data.type, date },
-    select: { attendeeProfileId: true, status: true, categorySnapshot: true },
+    select: {
+      attendeeProfileId: true, status: true, categorySnapshot: true,
+      cellGroupNameSnapshot: true, cellLeaderNameSnapshot: true,
+    },
   });
-  const statuses = new Map(records.map((record) => [record.attendeeProfileId, { status: record.status, category: record.categorySnapshot }]));
+  const statuses = new Map(records.map((record) => [record.attendeeProfileId, record]));
+  const leaderIds = [...new Set(attendees.map((attendee) => attendee.cellGroup?.leaderId).filter((id): id is string => Boolean(id)))];
+  const leaders = leaderIds.length
+    ? await db.user.findMany({ where: { id: { in: leaderIds } }, select: { id: true, firstName: true, lastName: true } })
+    : [];
+  const leaderNames = new Map(leaders.map((leader) => [leader.id, `${leader.firstName} ${leader.lastName}`.trim()]));
   return Response.json({
     date: parsed.data.date,
     type: parsed.data.type,
     attendees: attendees.map((attendee) => ({
       ...attendee,
       status: statuses.get(attendee.id)?.status ?? null,
-      categoryAtTime: statuses.get(attendee.id)?.category ?? attendee.category,
+      categoryAtTime: statuses.get(attendee.id)?.categorySnapshot ?? attendee.category,
+      cellGroupAtTime: statuses.get(attendee.id)?.cellGroupNameSnapshot ?? "Historical assignment unavailable",
+      cellLeaderAtTime: statuses.get(attendee.id)?.cellLeaderNameSnapshot ?? "Historical assignment unavailable",
+      currentCellGroup: attendee.cellGroup?.name ?? "Unassigned",
+      currentCellLeader: attendee.cellGroup?.leaderId ? leaderNames.get(attendee.cellGroup.leaderId) ?? "Unassigned" : "Unassigned",
     })),
   }, { headers: { "Cache-Control": "no-store" } });
 }

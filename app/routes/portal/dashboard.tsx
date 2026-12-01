@@ -153,7 +153,7 @@ export async function loader({ request }: LoaderFunctionArgs) {
     };
   }
 
-  if (user.role === "MEMBER" || user.role === "ATTENDEE") {
+  if (user.role === "MEMBER" || user.role === "ATTENDEE" || user.role === "YOUNG") {
     const [prayerRequestCount, servingInterestCount, prayerRequest, servingInterest, attendanceRecords] =
       await Promise.all([
         db.prayerRequest.count({ where: { memberId: user.id } }),
@@ -340,7 +340,9 @@ export default function DashboardPage() {
           ? "Usher"
           : user.role === "ATTENDEE"
             ? "Attendee"
-            : "Member";
+            : user.role === "YOUNG"
+              ? "Young"
+              : "Member";
   const today = calendarDateToUtc(churchToday).toLocaleDateString("en-PH", {
     timeZone: "UTC",
     weekday: "long",
@@ -428,7 +430,7 @@ export default function DashboardPage() {
             <PortalSectionHeading eyebrow="Administration" title="Quick Actions" />
             <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-4">
               <QuickActionCard
-                to="/portal/attendance"
+                to="/portal/attendance-entry"
                 title="Mark Attendance"
                 description="Update Sunday service or cell group attendance."
                 tone="warm"
@@ -548,7 +550,7 @@ export default function DashboardPage() {
         </div>
       ) : null}
 
-      {user.role === "MEMBER" || user.role === "ATTENDEE" ? (
+      {user.role === "MEMBER" || user.role === "ATTENDEE" || user.role === "YOUNG" ? (
         <div className="space-y-5">
           <PortalSection>
             <PortalSectionHeading
@@ -630,9 +632,9 @@ export default function DashboardPage() {
             <PortalSectionHeading
               eyebrow="Attendance team"
               title="Church-wide attendance"
-              subtitle="Record Sunday service or cell group attendance for every active portal account."
+              subtitle="Record Sunday service or cell group attendance for every active attendee profile."
               actions={
-                <Link to="/portal/attendance" className={portalButtonClasses()}>
+                <Link to="/portal/attendance-entry" className={portalButtonClasses()}>
                   Open Attendance
                 </Link>
               }

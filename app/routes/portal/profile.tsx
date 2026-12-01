@@ -248,7 +248,8 @@ export default function ProfilePage() {
     user.role === "ADMIN" ? "Administrator" :
     user.role === "CELL_LEADER" ? "Cell Leader" :
     user.role === "USHER" ? "Usher" :
-    user.role === "ATTENDEE" ? "Attendee" : "Member";
+    user.role === "ATTENDEE" ? "Attendee" :
+    user.role === "YOUNG" ? "Young" : "Member";
 
   useFocusFirstInvalidField({
     formRef: profileFormRef,

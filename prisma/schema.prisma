@@ -110,6 +110,8 @@ model Attendance {
   attendeeProfile AttendeeProfile @relation(fields: [attendeeProfileId], references: [id], onDelete: Restrict)
   cellGroupId String?
   cellGroup   CellGroup? @relation(fields: [cellGroupId], references: [id])
+  cellGroupNameSnapshot String?
+  cellLeaderNameSnapshot String?
   type        String
   status      String
   categorySnapshot String?

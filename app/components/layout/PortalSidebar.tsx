@@ -132,7 +132,7 @@ const ADMIN_NAV = [
 ];
 
 interface PortalSidebarProps {
-  userRole: "ADMIN" | "CELL_LEADER" | "USHER" | "MEMBER" | "ATTENDEE";
+  userRole: "ADMIN" | "CELL_LEADER" | "USHER" | "MEMBER" | "ATTENDEE" | "YOUNG";
   userName: string;
 }
 
@@ -155,14 +155,16 @@ function SidebarContent({
           ? "Usher"
           : userRole === "ATTENDEE"
             ? "Attendee"
-            : "Member";
+            : userRole === "YOUNG"
+              ? "Young"
+              : "Member";
   const initials = userName
     .split(" ")
     .map((part) => part[0])
     .join("")
     .slice(0, 2)
     .toUpperCase();
-  const isMemberPortalRole = userRole === "MEMBER" || userRole === "ATTENDEE";
+  const isMemberPortalRole = userRole === "MEMBER" || userRole === "ATTENDEE" || userRole === "YOUNG";
   const attendanceNavItem =
     userRole === "CELL_LEADER"
       ? NAV_ITEMS[1]!
@@ -321,7 +323,9 @@ export function PortalSidebar({ userRole, userName }: PortalSidebarProps) {
     to.startsWith("/portal/admin/")
       ? location.pathname.startsWith(to)
       : location.pathname === to,
-  );
+  ) ?? (location.pathname === "/portal/attendance-entry" && (userRole === "ADMIN" || userRole === "USHER")
+    ? { label: "Attendance & Check-in" }
+    : undefined);
   const mobileTitle = activeItem?.label ?? "Portal";
 
   return (

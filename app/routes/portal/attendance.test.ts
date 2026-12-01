@@ -8,6 +8,7 @@ const dbMock = {
   },
   user: {
     findMany: vi.fn(),
+    findUnique: vi.fn(),
   },
   attendance: {
     findMany: vi.fn(),
@@ -76,6 +77,7 @@ describe("portal attendance action", () => {
     dbMock.attendance.deleteMany.mockResolvedValue({ count: 1 });
     dbMock.cellGroup.findMany.mockResolvedValue([]);
     dbMock.cellGroup.findUnique.mockResolvedValue(null);
+    dbMock.user.findUnique.mockResolvedValue(null);
     dbMock.$transaction.mockImplementation(
       async (callback: (transaction: typeof dbMock) => Promise<unknown>) =>
         callback(dbMock),
@@ -83,37 +85,26 @@ describe("portal attendance action", () => {
     recordAdminAuditEventMock.mockResolvedValue(undefined);
   });
 
-  it("normalizes invalid loader filters to safe church defaults", async () => {
-    const { getChurchCalendarDate } = await import("~/lib/calendar-date");
+  it.each(["ADMIN", "USHER"])("routes %s to the shared roster while preserving filters", async (role) => {
+    requireUserMock.mockResolvedValueOnce({ user: { id: "staff_1", role, cellGroupId: null } });
     const { loader } = await import("~/routes/portal/attendance");
-
     const result = await loader({
-      request: new Request(
-        "https://church.test/portal/attendance?date=2025-02-30&type=OTHER&cellGroupId=missing",
-      ),
+      request: new Request("https://church.test/portal/attendance?date=2025-04-06&type=CELL_GROUP"),
       params: {},
       context: {},
-      unstable_url: new URL(
-        "https://church.test/portal/attendance?date=2025-02-30&type=OTHER&cellGroupId=missing",
-      ),
+      unstable_url: new URL("https://church.test/portal/attendance?date=2025-04-06&type=CELL_GROUP"),
       unstable_pattern: "/portal/attendance",
     });
-
-    expect(result).toMatchObject({
-      date: getChurchCalendarDate(),
-      type: "SUNDAY_SERVICE",
-      selectedCellGroupId: "",
-    });
-    expect(result.filterNotice).toContain("selected date was invalid");
-    expect(result.filterNotice).toContain("attendance type was invalid");
-    expect(result.filterNotice).toContain("cell group is unavailable");
+    expect(result).toBeInstanceOf(Response);
+    expect((result as Response).headers.get("Location")).toBe("/portal/attendance-entry?date=2025-04-06&type=CELL_GROUP");
   });
 
   it("shows a cell leader their assigned group and only its members", async () => {
     requireUserMock.mockResolvedValueOnce({
       user: { id: "leader_1", role: "CELL_LEADER", cellGroupId: "cg-alpha" },
     });
-    dbMock.cellGroup.findUnique.mockResolvedValueOnce({ name: "North Cell" });
+    dbMock.cellGroup.findUnique.mockResolvedValueOnce({ id: "cg-alpha", name: "North Cell", leaderId: "leader_1" });
+    dbMock.user.findUnique.mockResolvedValueOnce({ firstName: "Sam", lastName: "Leader" });
     dbMock.user.findMany.mockResolvedValueOnce([
       { id: "member_alpha", firstName: "Ada", lastName: "Member" },
     ]);
@@ -137,36 +128,6 @@ describe("portal attendance action", () => {
       expect.objectContaining({
         where: { isActive: true, cellGroupId: "cg-alpha" },
       }),
-    );
-  });
-
-  it("loads every active account for ushers without a group or role filter", async () => {
-    requireUserMock.mockResolvedValueOnce({
-      user: { id: "usher_1", role: "USHER", cellGroupId: null },
-    });
-    dbMock.user.findMany.mockResolvedValueOnce([
-      { id: "member_1", firstName: "Ada", lastName: "Member" },
-      { id: "leader_1", firstName: "Sam", lastName: "Leader" },
-      { id: "admin_1", firstName: "Alex", lastName: "Admin" },
-    ]);
-    const { loader } = await import("~/routes/portal/attendance");
-
-    const result = await loader({
-      request: new Request("https://church.test/portal/attendance"),
-      params: {},
-      context: {},
-      unstable_url: new URL("https://church.test/portal/attendance"),
-      unstable_pattern: "/portal/attendance",
-    });
-
-    expect(result).toMatchObject({
-      role: "USHER",
-      cellGroupName: null,
-      cellGroups: [],
-      members: [{ id: "member_1" }, { id: "leader_1" }, { id: "admin_1" }],
-    });
-    expect(dbMock.attendeeProfile.findMany).toHaveBeenCalledWith(
-      expect.objectContaining({ where: expect.objectContaining({ isActive: true }) }),
     );
   });
 

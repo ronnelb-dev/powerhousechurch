@@ -29,7 +29,7 @@ declare module "lucia" {
       email: string | null;
       firstName: string;
       lastName: string;
-      role: "ADMIN" | "CELL_LEADER" | "USHER" | "MEMBER" | "ATTENDEE";
+      role: "ADMIN" | "CELL_LEADER" | "USHER" | "MEMBER" | "ATTENDEE" | "YOUNG";
       cellGroupId: string | null;
     };
   }

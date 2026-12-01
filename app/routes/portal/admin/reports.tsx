@@ -194,12 +194,11 @@ export async function action({ request }: ActionFunctionArgs) {
       attendeeProfile: {
         select: { firstName: true, lastName: true, phone: true },
       },
-      cellGroup: { select: { name: true } },
     },
     orderBy: [{ date: "asc" }, { attendeeProfile: { lastName: "asc" } }],
   });
 
-  const header = "Date,Last Name,First Name,Category,Email,Phone,Cell Group,Type,Status";
+  const header = "Date,Last Name,First Name,Category,Email,Phone,Cell Group,Cell Leader,Type,Status";
   const rows = records.map((record) => {
     const date =
       record.date instanceof Date
@@ -212,7 +211,8 @@ export async function action({ request }: ActionFunctionArgs) {
       record.categorySnapshot ?? "Unclassified",
       record.user?.email ?? "",
       record.attendeeProfile?.phone ?? record.user?.phone ?? "",
-      record.cellGroup?.name ?? "Unassigned",
+      record.cellGroupNameSnapshot ?? "Historical assignment unavailable",
+      record.cellLeaderNameSnapshot ?? "Historical assignment unavailable",
       record.type,
       record.status,
     ]

@@ -83,7 +83,7 @@ describe("portal dashboard loader", () => {
     );
   });
 
-  it.each(["ADMIN", "CELL_LEADER", "USHER", "MEMBER", "ATTENDEE"])(
+  it.each(["ADMIN", "CELL_LEADER", "USHER", "MEMBER", "ATTENDEE", "YOUNG"])(
     "loads the next published events for %s dashboards",
     async (role) => {
       const firstStart = new Date("2026-12-10T10:00:00.000Z");

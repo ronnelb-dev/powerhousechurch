@@ -7,7 +7,7 @@ vi.mock("~/lib/db.server", () => ({ db: {} }));
 describe("attendance entry access", () => {
   beforeEach(() => vi.clearAllMocks());
 
-  it.each(["MEMBER", "ATTENDEE", "CELL_LEADER"])("denies %s", async (role) => {
+  it.each(["MEMBER", "ATTENDEE", "YOUNG", "CELL_LEADER"])("denies %s", async (role) => {
     requireUserMock.mockResolvedValue({ user: { id: "user_1", role, cellGroupId: "group_1" } });
     const { loader, action } = await import("~/routes/portal/attendance-entry");
     const args = {

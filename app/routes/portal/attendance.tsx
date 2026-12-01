@@ -6,6 +6,7 @@ import {
   useFetchers,
   useLocation,
   useNavigation,
+  redirect,
   isRouteErrorResponse,
   useRouteError,
   type LoaderFunctionArgs,
@@ -59,6 +60,10 @@ export async function loader({ request }: LoaderFunctionArgs) {
   assertAttendanceRole(user);
 
   const url = new URL(request.url);
+  if (["ADMIN", "USHER"].includes(user.role)) {
+    const query = url.searchParams.toString();
+    return redirect(`/portal/attendance-entry${query ? `?${query}` : ""}`);
+  }
   const churchToday = getChurchCalendarDate();
   const requestedDate = url.searchParams.get("date");
   const requestedType = url.searchParams.get("type");
@@ -89,10 +94,17 @@ export async function loader({ request }: LoaderFunctionArgs) {
 
   const selectedDate = calendarDateToUtc(date);
   const isFuture = date > churchToday;
+  type RosterMember = {
+    id: string;
+    firstName: string;
+    lastName: string;
+    category: string | null;
+    cellGroup: { id: string; name: string; leaderId: string } | null;
+  };
 
-  // Admins can filter members by group, cell leaders stay within their group,
-  // and ushers can mark attendance for every active portal account.
-  let members: { id: string; firstName: string; lastName: string; category: string | null }[] = [];
+  // Admin and usher requests are redirected to the shared attendee roster.
+  // Cell leaders continue to use this group-scoped screen.
+  let members: RosterMember[] = [];
   const cellGroups =
     user.role === "ADMIN"
       ? await db.cellGroup.findMany({
@@ -108,13 +120,18 @@ export async function loader({ request }: LoaderFunctionArgs) {
     validCellGroupIds.has(requestedCellGroupId)
       ? requestedCellGroupId
       : "";
-  const cellGroupName =
+  const assignedCellGroup =
     user.role === "CELL_LEADER" && user.cellGroupId
       ? (await db.cellGroup.findUnique({
           where: { id: user.cellGroupId },
-          select: { name: true },
-        }))?.name ?? null
+          select: { id: true, name: true, leaderId: true },
+        }))
       : null;
+  const cellGroupName = assignedCellGroup?.name ?? null;
+  const cellLeader = assignedCellGroup
+    ? await db.user.findUnique({ where: { id: assignedCellGroup.leaderId }, select: { firstName: true, lastName: true } })
+    : null;
+  const cellLeaderName = cellLeader ? `${cellLeader.firstName} ${cellLeader.lastName}`.trim() : null;
 
   if (
     user.role === "ADMIN" &&
@@ -135,7 +152,7 @@ export async function loader({ request }: LoaderFunctionArgs) {
         ...(selectedCellGroupId ? { cellGroupId: selectedCellGroupId } : {}),
       },
       orderBy: [{ lastName: "asc" }, { firstName: "asc" }],
-      select: { id: true, firstName: true, lastName: true, category: true },
+      select: { id: true, firstName: true, lastName: true, category: true, cellGroup: { select: { id: true, name: true, leaderId: true } } },
     });
   } else if (user.role === "CELL_LEADER") {
     // CELL_LEADER sees their own group only
@@ -144,7 +161,9 @@ export async function loader({ request }: LoaderFunctionArgs) {
         role: user.role,
         members: [],
         attendanceMap: {},
+        attendanceContextMap: {},
         cellGroupName: null,
+        cellLeaderName: null,
         date,
         type,
         isFuture,
@@ -157,13 +176,13 @@ export async function loader({ request }: LoaderFunctionArgs) {
     members = await db.attendeeProfile.findMany({
       where: { isActive: true, cellGroupId: user.cellGroupId },
       orderBy: [{ lastName: "asc" }, { firstName: "asc" }],
-      select: { id: true, firstName: true, lastName: true, category: true },
+      select: { id: true, firstName: true, lastName: true, category: true, cellGroup: { select: { id: true, name: true, leaderId: true } } },
     });
   } else {
     members = await db.attendeeProfile.findMany({
       where: { isActive: true },
       orderBy: [{ lastName: "asc" }, { firstName: "asc" }],
-      select: { id: true, firstName: true, lastName: true, category: true },
+      select: { id: true, firstName: true, lastName: true, category: true, cellGroup: { select: { id: true, name: true, leaderId: true } } },
     });
   }
 
@@ -174,17 +193,34 @@ export async function loader({ request }: LoaderFunctionArgs) {
       type,
       date: selectedDate,
     },
-    select: { attendeeProfileId: true, status: true },
+    select: {
+      attendeeProfileId: true,
+      status: true,
+      categorySnapshot: true,
+      cellGroupNameSnapshot: true,
+      cellLeaderNameSnapshot: true,
+    },
   });
   const attendanceMap = Object.fromEntries(
     records.map((r) => [String(r.attendeeProfileId), r.status as "PRESENT" | "ABSENT"])
   );
+  const recordMap = new Map(records.map((record) => [record.attendeeProfileId, record]));
+  const attendanceContextMap = Object.fromEntries(members.map((member) => {
+    const record = recordMap.get(member.id);
+    return [member.id, {
+      category: record ? record.categorySnapshot ?? "Unclassified" : member.category ?? "Unclassified",
+      cellGroupName: record ? record.cellGroupNameSnapshot ?? "Historical assignment unavailable" : member.cellGroup?.name ?? "Unassigned",
+      cellLeaderName: record ? record.cellLeaderNameSnapshot ?? "Historical assignment unavailable" : cellLeaderName ?? "Unassigned",
+    }];
+  }));
 
   return {
     role: user.role,
     members,
     attendanceMap,
+    attendanceContextMap,
     cellGroupName,
+    cellLeaderName,
     date,
     type,
     isFuture,
@@ -306,6 +342,7 @@ export default function AttendancePage() {
     role,
     members,
     attendanceMap,
+    attendanceContextMap,
     cellGroupName,
     date,
     type,
@@ -756,7 +793,9 @@ export default function AttendancePage() {
                 userId={member.id}
                 firstName={member.firstName}
                 lastName={member.lastName}
-                category={member.category}
+                category={attendanceContextMap[member.id]?.category ?? member.category}
+                cellGroupName={attendanceContextMap[member.id]?.cellGroupName ?? "Unassigned"}
+                cellLeaderName={attendanceContextMap[member.id]?.cellLeaderName ?? "Unassigned"}
                 currentStatus={projectedAttendanceMap[member.id] ?? null}
                 date={date}
                 type={type}

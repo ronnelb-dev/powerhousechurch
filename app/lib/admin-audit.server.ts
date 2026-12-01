@@ -1,7 +1,7 @@
 import { db } from "~/lib/db.server";
 import { getClientIpAddress } from "~/lib/rate-limit.server";
 
-type AuditActorRole = "ADMIN" | "CELL_LEADER" | "USHER" | "MEMBER" | "ATTENDEE";
+type AuditActorRole = "ADMIN" | "CELL_LEADER" | "USHER" | "MEMBER" | "ATTENDEE" | "YOUNG";
 
 type AuditEventInput = {
   request: Request;

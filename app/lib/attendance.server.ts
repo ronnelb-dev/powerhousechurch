@@ -34,7 +34,7 @@ export function assertAttendanceRole(
 export async function resolveAttendanceMembers({
   actor,
   userIds,
-  adminMembersOnly = true,
+  adminMembersOnly = false,
 }: {
   actor: AttendanceActor;
   userIds: string[];
@@ -99,6 +99,32 @@ export async function updateAttendanceRecords({
 }) {
   const selectedDate = calendarDateToUtc(date);
   const userIds = members.map((member) => member.id);
+  const groupIds = [...new Set(members.map((member) => member.cellGroupId).filter((id): id is string => Boolean(id)))];
+  const groups = groupIds.length
+    ? await db.cellGroup.findMany({
+        where: { id: { in: groupIds } },
+        select: { id: true, name: true, leaderId: true },
+      })
+    : [];
+  const leaderIds = [...new Set(groups.map((group) => group.leaderId))];
+  const leaders = leaderIds.length
+    ? await db.user.findMany({
+        where: { id: { in: leaderIds } },
+        select: { id: true, firstName: true, lastName: true },
+      })
+    : [];
+  const leaderNames = new Map(leaders.map((leader) => [leader.id, `${leader.firstName} ${leader.lastName}`.trim()]));
+  const groupsById = new Map(groups.map((group) => [group.id, {
+    name: group.name,
+    leaderName: leaderNames.get(group.leaderId) ?? "Unassigned",
+  }]));
+  const assignmentSnapshot = (member: AttendanceMember) => {
+    const group = member.cellGroupId ? groupsById.get(member.cellGroupId) : undefined;
+    return {
+      cellGroupNameSnapshot: group?.name ?? "Unassigned",
+      cellLeaderNameSnapshot: group?.leaderName ?? "Unassigned",
+    };
+  };
   let previousStatuses: Record<string, string> = {};
 
   if (atomic) {
@@ -132,6 +158,7 @@ export async function updateAttendanceRecords({
                 cellGroupId: member.cellGroupId,
                 userId: member.linkedUserId,
                 categorySnapshot: member.category,
+                ...assignmentSnapshot(member),
               },
               create: {
                 attendeeProfileId: member.id,
@@ -142,6 +169,7 @@ export async function updateAttendanceRecords({
                 markedById: actorId,
                 cellGroupId: member.cellGroupId,
                 categorySnapshot: member.category,
+                ...assignmentSnapshot(member),
               },
             }),
           ),
@@ -186,6 +214,7 @@ export async function updateAttendanceRecords({
           cellGroupId: member.cellGroupId,
           userId: member.linkedUserId,
           categorySnapshot: member.category,
+          ...assignmentSnapshot(member),
         },
         create: {
           attendeeProfileId: member.id,
@@ -196,6 +225,7 @@ export async function updateAttendanceRecords({
           markedById: actorId,
           cellGroupId: member.cellGroupId,
           categorySnapshot: member.category,
+          ...assignmentSnapshot(member),
         },
       });
     } else {

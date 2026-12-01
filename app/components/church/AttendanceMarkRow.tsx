@@ -14,6 +14,8 @@ interface AttendanceMarkRowProps {
   firstName: string;
   lastName: string;
   category?: string | null;
+  cellGroupName?: string | null;
+  cellLeaderName?: string | null;
   currentStatus: "PRESENT" | "ABSENT" | null;
   date: string;
   type: "SUNDAY_SERVICE" | "CELL_GROUP";
@@ -27,6 +29,8 @@ export function AttendanceMarkRow({
   firstName,
   lastName,
   category,
+  cellGroupName,
+  cellLeaderName,
   currentStatus,
   date,
   type,
@@ -144,6 +148,11 @@ export function AttendanceMarkRow({
           ) : (
             <p className="mt-0.5 font-sans text-xs text-amber-700">Category not set</p>
           )}
+          {(cellGroupName || cellLeaderName) ? (
+            <p className="mt-1 break-words font-sans text-xs text-gray-600">
+              {cellGroupName ?? "Unassigned"} · {cellLeaderName ?? "Unassigned"}
+            </p>
+          ) : null}
           {optimisticStatus && (
             <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1">
               <p

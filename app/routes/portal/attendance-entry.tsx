@@ -27,6 +27,16 @@ const categoryName: Record<string, string> = {
   KIDS: "Kids",
 };
 const isEntryRole = (role: string) => role === "ADMIN" || role === "USHER";
+type AttendanceEntryProfile = {
+  id: string;
+  firstName: string;
+  lastName: string;
+  category: string | null;
+  cellGroupId: string | null;
+  guardianProfileId: string | null;
+  linkedUser: { username: string | null; isEmailVerified: boolean; role: string } | null;
+  cellGroup: { id: string; name: string; leaderId: string } | null;
+};
 
 export async function loader({ request }: LoaderFunctionArgs) {
   const { user } = await requireUser(request);
@@ -34,13 +44,21 @@ export async function loader({ request }: LoaderFunctionArgs) {
   const url = new URL(request.url);
   const q = (url.searchParams.get("q") ?? "").trim().slice(0, 80);
   const selectedId = url.searchParams.get("selected") ?? "";
+  const lookupOnly = url.searchParams.get("lookup") === "1";
+  const requestedStatus = url.searchParams.get("status");
+  const statusFilter = ["ALL", "PRESENT", "ABSENT", "UNMARKED"].includes(requestedStatus ?? "")
+    ? requestedStatus!
+    : "UNMARKED";
+  const categoryFilter = CATEGORIES.includes(url.searchParams.get("category") as (typeof CATEGORIES)[number])
+    ? url.searchParams.get("category")!
+    : "";
+  const cellGroupFilter = url.searchParams.get("cellGroupId") ?? "";
   const today = getChurchCalendarDate();
   const requestedDate = url.searchParams.get("date") ?? "";
   const date = isCalendarDate(requestedDate) && requestedDate <= today ? requestedDate : today;
   const requestedType = url.searchParams.get("type");
   const type: AttendanceType = requestedType === "CELL_GROUP" ? "CELL_GROUP" : "SUNDAY_SERVICE";
   const terms = q.split(/\s+/).filter(Boolean).slice(0, 4);
-  const includeRoster = terms.length === 0;
   const attendeeWhere = {
     isActive: true,
     ...(terms.length ? {
@@ -62,11 +80,12 @@ export async function loader({ request }: LoaderFunctionArgs) {
     selectedId ? db.attendeeProfile.findFirst({
       where: { id: selectedId, isActive: true },
       select: { id: true, firstName: true, lastName: true, category: true, cellGroupId: true,
+        guardianProfileId: true,
         cellGroup: { select: { id: true, name: true, leaderId: true } },
         linkedUser: { select: { username: true, isEmailVerified: true, role: true } } },
     }) : Promise.resolve(null),
     db.cellGroup.findMany({
-      where: { isActive: true, leaderId: { not: "" } },
+      where: { isActive: true },
       orderBy: { name: "asc" },
       select: { id: true, name: true, leaderId: true },
     }),
@@ -76,7 +95,7 @@ export async function loader({ request }: LoaderFunctionArgs) {
       orderBy: [{ lastName: "asc" }, { firstName: "asc" }],
       select: { id: true, firstName: true, lastName: true },
     }),
-    includeRoster ? db.attendeeProfile.findMany({
+    !lookupOnly ? db.attendeeProfile.findMany({
       where: { isActive: true },
       orderBy: [{ lastName: "asc" }, { firstName: "asc" }],
       select: {
@@ -84,30 +103,60 @@ export async function loader({ request }: LoaderFunctionArgs) {
         firstName: true,
         lastName: true,
         category: true,
+        cellGroupId: true,
+        guardianProfileId: true,
+        linkedUser: { select: { username: true, isEmailVerified: true, role: true } },
         cellGroup: { select: { id: true, name: true, leaderId: true } },
       },
     }) : Promise.resolve([]),
   ]);
   const attendanceDate = calendarDateToUtc(date);
-  const attendanceRecords = roster.length ? await db.attendance.findMany({
-    where: { attendeeProfileId: { in: roster.map((profile) => profile.id) }, type, date: attendanceDate },
-    select: { attendeeProfileId: true, status: true },
+  const attendanceProfileIds = [...new Set([
+    ...roster.map((profile) => profile.id),
+    ...matches.map((profile) => profile.id),
+    ...(selected ? [selected.id] : []),
+  ])];
+  const attendanceRecords = attendanceProfileIds.length ? await db.attendance.findMany({
+    where: { attendeeProfileId: { in: attendanceProfileIds }, type, date: attendanceDate },
+    select: {
+      attendeeProfileId: true, status: true, categorySnapshot: true,
+      cellGroupNameSnapshot: true, cellLeaderNameSnapshot: true,
+    },
   }) : [];
-  const attendanceMap = Object.fromEntries(attendanceRecords.map((record) => [record.attendeeProfileId, record.status]));
+  const attendanceMap = new Map(attendanceRecords.map((record) => [record.attendeeProfileId, record]));
   const leaderIds = [...new Set([...groups.map((g) => g.leaderId), ...(selected?.cellGroup?.leaderId ? [selected.cellGroup.leaderId] : []), ...matches.map((m) => m.cellGroup?.leaderId).filter((id): id is string => Boolean(id)), ...roster.map((profile) => profile.cellGroup?.leaderId).filter((id): id is string => Boolean(id))])];
   const leaders = leaderIds.length ? await db.user.findMany({ where: { id: { in: leaderIds } }, select: { id: true, firstName: true, lastName: true } }) : [];
   const leaderNames = new Map(leaders.map((leader) => [leader.id, `${leader.firstName} ${leader.lastName}`.trim()]));
-  const withLeader = (profile: typeof selected | (typeof matches)[number] | null) => profile ? {
-    ...profile,
-    cellLeaderName: profile.cellGroup?.leaderId ? leaderNames.get(profile.cellGroup.leaderId) ?? "Assigned leader" : "Unassigned",
-  } : null;
-  const rosterWithLeader = roster.map((profile) => ({
-    ...profile,
-    cellLeaderName: profile.cellGroup?.leaderId ? leaderNames.get(profile.cellGroup.leaderId) ?? "Assigned leader" : "Unassigned",
-  }));
+  const withDetails = (profile: AttendanceEntryProfile) => {
+    const record = attendanceMap.get(profile.id);
+    const currentCellGroupName = profile.cellGroup?.name ?? "Unassigned";
+    const currentCellLeaderName = profile.cellGroup?.leaderId
+      ? leaderNames.get(profile.cellGroup.leaderId) ?? "Unassigned"
+      : "Unassigned";
+    return {
+      ...profile,
+      status: record?.status ?? null,
+      categoryAtTime: record ? record.categorySnapshot ?? "Unclassified" : profile.category ?? "Unclassified",
+      cellGroupAtTime: record ? record.cellGroupNameSnapshot ?? "Historical assignment unavailable" : currentCellGroupName,
+      cellLeaderAtTime: record ? record.cellLeaderNameSnapshot ?? "Historical assignment unavailable" : currentCellLeaderName,
+      currentCellGroupName,
+      currentCellLeaderName,
+    };
+  };
   return {
-    q, matches: matches.map((match) => withLeader(match)!), selected: withLeader(selected), groups: groups.map((group) => ({ ...group, leaderName: leaderNames.get(group.leaderId) ?? "Cell leader" })), guardians,
-    date, type, roster: rosterWithLeader, attendanceMap, today,
+    q,
+    matches: matches.map(withDetails),
+    selected: selected ? withDetails(selected) : null,
+    groups: groups.map((group) => ({ ...group, leaderName: leaderNames.get(group.leaderId) ?? "Cell leader" })),
+    guardians,
+    date,
+    type,
+    roster: roster.map(withDetails),
+    attendanceMap: Object.fromEntries(attendanceRecords.map((record) => [record.attendeeProfileId, record.status])),
+    statusFilter,
+    categoryFilter,
+    cellGroupFilter,
+    today,
   };
 }
 
@@ -143,7 +192,23 @@ export async function action({ request }: ActionFunctionArgs) {
       const group = cellGroupId ? await db.cellGroup.findUnique({ where: { id: cellGroupId }, select: { name: true, leaderId: true } }) : null;
       const leader = group ? await db.user.findUnique({ where: { id: group.leaderId }, select: { firstName: true, lastName: true } }) : null;
       await recordAdminAuditEvent({ request, actorId: user.id, actorRole: user.role, action: "attendee.create", entityType: "attendeeProfile", entityId: created.attendee.id, summary: `Created attendee profile for ${firstName} ${lastName}`, details: { category, cellGroupId, linkedLogin: Boolean(created.username) } });
-      return { created: { ...created.attendee, cellLeaderName: leader ? `${leader.firstName} ${leader.lastName}`.trim() : "Unassigned" }, username: created.username, inviteSent: created.inviteSent };
+      return {
+        created: {
+          ...created.attendee,
+          cellGroupId,
+          guardianProfileId,
+          linkedUser: created.username ? { username: created.username, isEmailVerified: false, role: "ATTENDEE" } : null,
+          cellGroup: group ? { id: cellGroupId!, name: group.name, leaderId: group.leaderId } : null,
+          categoryAtTime: categoryName[created.attendee.category ?? ""] ?? "Unclassified",
+          cellGroupAtTime: group?.name ?? "Unassigned",
+          cellLeaderAtTime: leader ? `${leader.firstName} ${leader.lastName}`.trim() : "Unassigned",
+          currentCellGroupName: group?.name ?? "Unassigned",
+          currentCellLeaderName: leader ? `${leader.firstName} ${leader.lastName}`.trim() : "Unassigned",
+          status: null,
+        },
+        username: created.username,
+        inviteSent: created.inviteSent,
+      };
     } catch (error) {
       return { error: error instanceof Error ? error.message : "Could not create this attendee. Please try again." };
     }
@@ -159,11 +224,11 @@ export async function action({ request }: ActionFunctionArgs) {
     }
   }
 
-  if (intent === "bulk-mark-present") {
+  if (["bulk-mark-present", "bulk-mark-absent", "bulk-clear"].includes(intent)) {
     const attendeeProfileIds = [...new Set(form.getAll("attendeeProfileIds").map(String).filter(Boolean))];
     const date = String(form.get("date") ?? "");
     const type = String(form.get("type") ?? "");
-    if (!attendeeProfileIds.length) return { error: "Select at least one unmarked attendee." };
+    if (!attendeeProfileIds.length) return { error: "Select at least one attendee." };
     if (!isCalendarDate(date) || date > getChurchCalendarDate()) return { error: "Choose a valid date that is not in the future." };
     if (type !== "SUNDAY_SERVICE" && type !== "CELL_GROUP") return { error: "Choose a valid gathering." };
 
@@ -172,31 +237,38 @@ export async function action({ request }: ActionFunctionArgs) {
       select: { id: true, firstName: true, lastName: true, cellGroupId: true, linkedUserId: true, category: true },
     });
     if (profiles.length !== attendeeProfileIds.length) return { error: "Some selected attendees are unavailable. Refresh the list and try again." };
-    const alreadyMarked = await db.attendance.findMany({
-      where: { attendeeProfileId: { in: attendeeProfileIds }, type, date: calendarDateToUtc(date) },
-      select: { attendeeProfileId: true },
-    });
-    if (alreadyMarked.length) return { error: "Some selected attendees already have an attendance status. Refresh the list and try again." };
-
-    await updateAttendanceRecords({
+    const status: AttendanceStatus | null = intent === "bulk-mark-present"
+      ? "PRESENT"
+      : intent === "bulk-mark-absent"
+        ? "ABSENT"
+        : null;
+    const saved = await updateAttendanceRecords({
       actorId: user.id,
       members: profiles.map(({ id, cellGroupId, linkedUserId, category }) => ({ id, cellGroupId, linkedUserId, category })),
       date,
       type: type as AttendanceType,
-      status: "PRESENT",
+      status,
       atomic: true,
     });
-    await recordAdminAuditEvent({
-      request,
-      actorId: user.id,
-      actorRole: user.role,
-      action: "attendance.mark.bulk",
-      entityType: "attendance",
-      entityId: `${type}:${date}:bulk`,
-      summary: `Marked ${profiles.length} attendees present for ${date}`,
-      details: { attendeeProfileIds, attendanceType: type, date, status: "PRESENT" },
-    });
-    return { marked: `Marked ${profiles.length} attendee${profiles.length === 1 ? "" : "s"} present.` };
+    if (status || saved.affectedIds.length > 0) {
+      await recordAdminAuditEvent({
+        request,
+        actorId: user.id,
+        actorRole: user.role,
+        action: status ? "attendance.mark.bulk" : "attendance.clear.bulk",
+        entityType: "attendance",
+        entityId: `${type}:${date}:bulk`,
+        summary: status
+          ? `Marked ${profiles.length} attendees ${status.toLowerCase()} for ${date}`
+          : `Cleared attendance for ${saved.affectedIds.length} attendees on ${date}`,
+        details: { attendeeProfileIds, attendanceType: type, date, status, previousStatuses: saved.previousStatuses },
+      });
+    }
+    return {
+      marked: status
+        ? `Marked ${profiles.length} attendee${profiles.length === 1 ? "" : "s"} ${status === "PRESENT" ? "present" : "absent"}.`
+        : `Cleared attendance for ${saved.affectedIds.length} attendee${saved.affectedIds.length === 1 ? "" : "s"}.`,
+    };
   }
 
   if (intent === "mark") {
@@ -211,7 +283,21 @@ export async function action({ request }: ActionFunctionArgs) {
     if (!profile) return { error: "This attendee is unavailable. Search and select them again." };
     const saved = await updateAttendanceRecords({ actorId: user.id, members: [{ id: profile.id, cellGroupId: profile.cellGroupId, linkedUserId: profile.linkedUserId, category: profile.category }], date, type: type as AttendanceType, status: status as AttendanceStatus, atomic: false });
     await recordAdminAuditEvent({ request, actorId: user.id, actorRole: user.role, action: "attendance.mark", entityType: "attendance", entityId: `${profile.id}:${type}:${date}`, summary: `Marked ${profile.firstName} ${profile.lastName} ${status.toLowerCase()} for ${date}`, details: { attendeeProfileId, attendanceType: type, date, status, previousStatuses: saved.previousStatuses } });
-    return { marked: `${profile.firstName} ${profile.lastName} marked ${status === "PRESENT" ? "present" : "absent"}.`, selectedId: profile.id };
+    return { marked: `${profile.firstName} ${profile.lastName} marked ${status === "PRESENT" ? "present" : "absent"}.`, selectedId: profile.id, status };
+  }
+  if (intent === "clear") {
+    const attendeeProfileId = String(form.get("attendeeProfileId") ?? "");
+    const date = String(form.get("date") ?? "");
+    const type = String(form.get("type") ?? "");
+    if (!isCalendarDate(date) || date > getChurchCalendarDate()) return { error: "Choose a valid date that is not in the future." };
+    if (type !== "SUNDAY_SERVICE" && type !== "CELL_GROUP") return { error: "Choose a valid gathering." };
+    const profile = await db.attendeeProfile.findFirst({ where: { id: attendeeProfileId, isActive: true }, select: { id: true, firstName: true, lastName: true, category: true, cellGroupId: true, linkedUserId: true } });
+    if (!profile) return { error: "This attendee is unavailable. Search and select them again." };
+    const saved = await updateAttendanceRecords({ actorId: user.id, members: [{ id: profile.id, cellGroupId: profile.cellGroupId, linkedUserId: profile.linkedUserId, category: profile.category }], date, type: type as AttendanceType, status: null, atomic: false });
+    if (saved.affectedIds.length) {
+      await recordAdminAuditEvent({ request, actorId: user.id, actorRole: user.role, action: "attendance.clear", entityType: "attendance", entityId: `${profile.id}:${type}:${date}`, summary: `Cleared attendance for ${profile.firstName} ${profile.lastName} on ${date}`, details: { attendeeProfileId, attendanceType: type, date, previousStatuses: saved.previousStatuses } });
+    }
+    return { marked: `${profile.firstName} ${profile.lastName} returned to unmarked.`, selectedId: profile.id, status: null };
   }
   return { error: "Unknown action." };
 }
@@ -228,6 +314,9 @@ export default function AttendanceEntryPage() {
   const [type, setType] = useState<AttendanceType>(data.type);
   const [rosterQuery, setRosterQuery] = useState("");
   const [selectedRosterIds, setSelectedRosterIds] = useState<string[]>([]);
+  const [statusFilter, setStatusFilter] = useState(data.statusFilter);
+  const [categoryFilter, setCategoryFilter] = useState(data.categoryFilter);
+  const [cellGroupFilter, setCellGroupFilter] = useState(data.cellGroupFilter);
   const [debouncedSearchPending, setDebouncedSearchPending] = useState(false);
   useEffect(() => setQuery(data.q), [data.q]);
   useEffect(() => setSelectedId(data.selected?.id ?? ""), [data.selected?.id]);
@@ -250,6 +339,7 @@ export default function AttendanceEntryPage() {
     const loadingTimer = window.setTimeout(() => setDebouncedSearchPending(true), 150);
     const searchTimer = window.setTimeout(() => {
       const params = new URLSearchParams({ q: normalizedQuery, date, type });
+      params.set("lookup", "1");
       searcher.load(`/portal/attendance-entry?${params}`);
     }, 250);
     return () => {
@@ -257,7 +347,11 @@ export default function AttendanceEntryPage() {
       window.clearTimeout(searchTimer);
     };
   }, [date, query, type]);
-  const matches = searcher.data?.matches ?? data.matches;
+  const matches = searcher.data?.q === query.trim()
+    ? searcher.data.matches
+    : query.trim() === data.q
+      ? data.matches
+      : [];
   const isCurrentSearchResultReady =
     searcher.state === "idle" && searcher.data?.q === query.trim();
   const isSearchLoading =
@@ -268,32 +362,45 @@ export default function AttendanceEntryPage() {
   const selectedProfile = selected && selected.id === selectedId
     ? selected
     : matches.find((match) => match.id === selectedId) ?? (data.selected?.id === selectedId ? data.selected : null);
+  const displayedSelectedStatus = result && "selectedId" in result && result.selectedId === selectedProfile?.id && "status" in result
+    ? result.status
+    : selectedProfile?.status ?? null;
   const isSubmitting = navigation.state === "submitting";
   const isBusy = navigation.state !== "idle";
   const normalizedRosterQuery = rosterQuery.trim().toLocaleLowerCase();
-  const unmarkedRoster = useMemo(() => data.roster.filter((attendee) => {
-    if (data.attendanceMap[attendee.id]) return false;
+  const filteredRoster = useMemo(() => data.roster.filter((attendee) => {
+    const status = data.attendanceMap[attendee.id];
+    if (statusFilter !== "ALL" && (statusFilter === "UNMARKED" ? status : status !== statusFilter)) return false;
+    if (categoryFilter && (attendee.categoryAtTime ?? attendee.category ?? "") !== categoryFilter) return false;
+    if (cellGroupFilter === "unassigned" && attendee.cellGroupId) return false;
+    if (cellGroupFilter && cellGroupFilter !== "unassigned" && attendee.cellGroupId !== cellGroupFilter) return false;
     if (!normalizedRosterQuery) return true;
-    const searchable = `${attendee.firstName} ${attendee.lastName} ${attendee.cellGroup?.name ?? ""} ${attendee.cellLeaderName} ${categoryName[attendee.category ?? ""] ?? ""}`.toLocaleLowerCase();
+    const searchable = `${attendee.firstName} ${attendee.lastName} ${attendee.cellGroupAtTime} ${attendee.cellLeaderAtTime} ${categoryName[attendee.categoryAtTime ?? attendee.category ?? ""] ?? ""}`.toLocaleLowerCase();
     return searchable.includes(normalizedRosterQuery);
-  }), [data.attendanceMap, data.roster, normalizedRosterQuery]);
+  }), [categoryFilter, cellGroupFilter, data.attendanceMap, data.roster, normalizedRosterQuery, statusFilter]);
   useEffect(() => {
-    const visibleIds = new Set(unmarkedRoster.map((attendee) => attendee.id));
+    const visibleIds = new Set(filteredRoster.map((attendee) => attendee.id));
     setSelectedRosterIds((current) => {
       const next = current.filter((id) => visibleIds.has(id));
       return next.length === current.length ? current : next;
     });
-  }, [unmarkedRoster]);
+  }, [filteredRoster]);
   const selectedRosterSet = new Set(selectedRosterIds);
-  const allVisibleRosterSelected = unmarkedRoster.length > 0 && unmarkedRoster.every((attendee) => selectedRosterSet.has(attendee.id));
+  const allVisibleRosterSelected = filteredRoster.length > 0 && filteredRoster.every((attendee) => selectedRosterSet.has(attendee.id));
   const updateAttendanceFilters = (nextDate: string, nextType: AttendanceType) => {
     setDate(nextDate);
     setType(nextType);
-    const params = new URLSearchParams({ date: nextDate, type: nextType });
+    const params = new URLSearchParams({
+      date: nextDate,
+      type: nextType,
+      status: statusFilter,
+      ...(categoryFilter ? { category: categoryFilter } : {}),
+      ...(cellGroupFilter ? { cellGroupId: cellGroupFilter } : {}),
+    });
     navigate(`/portal/attendance-entry?${params}`);
   };
   const toggleVisibleRoster = () => {
-    const visibleIds = unmarkedRoster.map((attendee) => attendee.id);
+    const visibleIds = filteredRoster.map((attendee) => attendee.id);
     setSelectedRosterIds((current) => allVisibleRosterSelected
       ? current.filter((id) => !visibleIds.includes(id))
       : [...new Set([...current, ...visibleIds])]);
@@ -313,66 +420,75 @@ export default function AttendanceEntryPage() {
         </div>
         <p className="mt-2 text-sm text-gray-500">The same gathering and date apply to quick check-in and the unmarked list.</p>
       </PortalSection>
-      <div className="grid items-start gap-5 xl:grid-cols-[minmax(0,1.3fr)_minmax(19rem,0.7fr)]">
-        <div className="grid gap-5">
-          <PortalSection>
-            <h2 className="text-lg font-bold text-gray-900">Find an attendee</h2>
-            <label htmlFor="attendee-search" className="mt-3 block text-sm font-semibold text-gray-700">Search by first or last name</label>
-            <div className="relative mt-1">
-              <input id="attendee-search" autoComplete="off" value={query} onChange={(event) => { setSelectedId(""); setQuery(event.target.value); }} placeholder="Start typing a name…" aria-controls="attendee-search-results" aria-expanded={Boolean(query.trim())} className="min-h-12 w-full rounded-xl border border-gray-300 px-4 pr-12 text-base shadow-sm outline-none focus:border-red-700 focus:ring-2 focus:ring-red-100" />
-              {isSearchLoading ? <span aria-hidden="true" className="pointer-events-none absolute inset-y-0 right-4 flex items-center"><span className="h-5 w-5 animate-spin rounded-full border-2 border-gray-300 border-t-red-700" /></span> : null}
-            </div>
-            {query.trim() ? <div id="attendee-search-results" className="mt-2 overflow-hidden rounded-xl border border-gray-200" role="listbox" aria-label="Matching attendees" aria-busy={isSearchLoading}>
-              <div>
-                {isSearchLoading ? <>
-                  <p role="status" aria-live="polite" className="sr-only">Searching attendees…</p>
-                  <div aria-hidden="true" className="space-y-1 bg-white p-3">
-                    {[0, 1, 2].map((row) => <div key={row} className="flex min-h-12 animate-pulse flex-col justify-center gap-2 border-b border-gray-100 px-1 last:border-0"><span className="h-3 w-2/5 rounded bg-gray-200" /><span className="h-2.5 w-3/5 rounded bg-gray-100" /></div>)}
-                  </div>
-                </> : matches.length ? matches.map((match) => <button key={match.id} type="button" role="option" aria-selected={selectedId === match.id} onClick={() => { setSelectedId(match.id); const params = new URLSearchParams({ q: query.trim(), selected: match.id, date, type }); searcher.load(`/portal/attendance-entry?${params}`); }} className={`flex min-h-14 w-full flex-col items-start gap-0.5 border-b border-gray-100 px-4 py-2 text-left last:border-b-0 hover:bg-red-50 ${selectedId === match.id ? "bg-red-50" : "bg-white"}`}><span className="font-semibold text-gray-900">{match.firstName} {match.lastName}</span><span className="text-xs text-gray-500">{categoryName[match.category ?? ""] ?? "Category not set"} · {match.cellLeaderName}</span></button>) : <p role="status" className="px-4 py-3 text-sm text-gray-500">No active match. Add a new attendee using the form.</p>}
+      <div className="grid items-start gap-5 xl:grid-cols-[minmax(0,1.3fr)_minmax(19rem,0.7fr)] xl:auto-rows-max">
+        <PortalSection className="xl:col-start-1 xl:row-start-1">
+          <h2 className="text-lg font-bold text-gray-900">Find an attendee</h2>
+          <label htmlFor="attendee-search" className="mt-3 block text-sm font-semibold text-gray-700">Search by first or last name</label>
+          <div className="relative mt-1">
+            <input id="attendee-search" autoComplete="off" value={query} onKeyDown={(event) => { if (event.key === "Escape") { setSelectedId(""); setQuery(""); } }} onChange={(event) => { setSelectedId(""); setQuery(event.target.value); }} placeholder="Start typing a name…" aria-controls="attendee-search-results" className="min-h-12 w-full rounded-xl border border-gray-300 px-4 pr-12 text-base shadow-sm outline-none focus:border-red-700 focus:ring-2 focus:ring-red-100" />
+            {isSearchLoading ? <span aria-hidden="true" className="pointer-events-none absolute inset-y-0 right-4 flex items-center"><span className="h-5 w-5 animate-spin rounded-full border-2 border-gray-300 border-t-red-700" /></span> : null}
+          </div>
+          {query.trim() ? <div id="attendee-search-results" className="mt-2 overflow-hidden rounded-xl border border-gray-200" role="region" aria-label="Matching attendees" aria-busy={isSearchLoading}>
+            {isSearchLoading ? <>
+              <p role="status" aria-live="polite" className="sr-only">Searching attendees…</p>
+              <div aria-hidden="true" className="space-y-1 bg-white p-3">
+                {[0, 1, 2].map((row) => <div key={row} className="flex min-h-12 animate-pulse flex-col justify-center gap-2 border-b border-gray-100 px-1 last:border-0"><span className="h-3 w-2/5 rounded bg-gray-200" /><span className="h-2.5 w-3/5 rounded bg-gray-100" /></div>)}
               </div>
-            </div> : <p className="mt-2 text-sm text-gray-500">Suggestions show the attendee’s category and cell leader. Select a match to avoid creating a duplicate.</p>}
-          </PortalSection>
-          {selectedProfile ? <PortalSection className="border-red-100 bg-red-50/40">
-            <div className="flex flex-wrap items-start justify-between gap-2"><div><p className="text-xs font-bold uppercase tracking-wider text-red-700">Selected attendee</p><h2 className="mt-1 text-xl font-bold text-gray-900">{selectedProfile.firstName} {selectedProfile.lastName}</h2><p className="mt-1 text-sm text-gray-600">{categoryName[selectedProfile.category ?? ""] ?? "Category not set"} · {selectedProfile.cellLeaderName ?? "Unassigned"}</p></div><button type="button" onClick={() => { setSelectedId(""); setQuery(""); }} className="min-h-10 rounded-lg px-3 text-sm font-semibold text-gray-600 hover:bg-white">Change</button></div>
-            {"linkedUser" in selectedProfile && selectedProfile.linkedUser?.role === "ATTENDEE" && !selectedProfile.linkedUser.isEmailVerified ? <Form method="post" className="mt-4"><input type="hidden" name="intent" value="resend-setup" /><input type="hidden" name="attendeeProfileId" value={selectedProfile.id} /><button className={portalButtonClasses({ variant: "secondary", className: "min-h-10" })}>Resend account setup email</button></Form> : null}
-            <Form method="post" className="mt-4 grid grid-cols-2 gap-3"><input type="hidden" name="intent" value="mark" /><input type="hidden" name="attendeeProfileId" value={selectedProfile.id} /><input type="hidden" name="date" value={date} /><input type="hidden" name="type" value={type} /><button name="status" value="PRESENT" disabled={isSubmitting} className="min-h-14 rounded-xl bg-green-700 px-4 text-base font-bold text-white shadow-sm hover:bg-green-800 disabled:opacity-60">✓ Present</button><button name="status" value="ABSENT" disabled={isSubmitting} className="min-h-14 rounded-xl border border-gray-300 bg-white px-4 text-base font-bold text-gray-800 hover:bg-gray-50 disabled:opacity-60">Absent</button></Form>
-          </PortalSection> : null}
-          <PortalSection>
-            <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
-              <div><h2 className="text-lg font-bold text-gray-900">Unmarked attendees</h2><p className="mt-1 text-sm text-gray-500">{unmarkedRoster.length}{normalizedRosterQuery ? " matching" : ""} unmarked attendee{unmarkedRoster.length === 1 ? "" : "s"} for {type === "SUNDAY_SERVICE" ? "Sunday Service" : "Cell Group"} on {date}.</p></div>
-              <label className="grid w-full gap-1 text-sm font-semibold text-gray-700 sm:max-w-xs">Search this list<input value={rosterQuery} onChange={(event) => setRosterQuery(event.target.value)} placeholder="Name, category, or cell leader" className="min-h-11 rounded-xl border border-gray-300 px-3 font-normal" /></label>
-            </div>
-            <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-y border-gray-100 py-3">
-              <label className="inline-flex min-h-10 items-center gap-2 text-sm font-semibold text-gray-700"><input type="checkbox" checked={allVisibleRosterSelected} onChange={toggleVisibleRoster} disabled={!unmarkedRoster.length || isBusy} className="h-4 w-4 rounded border-gray-300 text-red-700 focus:ring-red-600" />Select all visible ({unmarkedRoster.length})</label>
-              <span className="text-sm text-gray-500">{selectedRosterIds.length} selected</span>
-            </div>
-            <Form method="post">
-              <input type="hidden" name="intent" value="bulk-mark-present" />
-              <input type="hidden" name="date" value={date} />
-              <input type="hidden" name="type" value={type} />
-              <div className="max-h-[32rem] divide-y divide-gray-100 overflow-y-auto">
-                {unmarkedRoster.length ? unmarkedRoster.map((attendee) => <label key={attendee.id} className="flex min-h-14 cursor-pointer items-center gap-3 px-1 py-2 hover:bg-gray-50">
-                  <input type="checkbox" name="attendeeProfileIds" value={attendee.id} checked={selectedRosterSet.has(attendee.id)} onChange={() => setSelectedRosterIds((current) => current.includes(attendee.id) ? current.filter((id) => id !== attendee.id) : [...current, attendee.id])} disabled={isBusy} className="h-4 w-4 shrink-0 rounded border-gray-300 text-red-700 focus:ring-red-600" />
-                  <span className="min-w-0 flex-1"><span className="block truncate font-semibold text-gray-900">{attendee.firstName} {attendee.lastName}</span><span className="block truncate text-xs text-gray-500">{categoryName[attendee.category ?? ""] ?? "Category not set"} · {attendee.cellLeaderName}</span></span>
-                </label>) : <p role="status" className="py-8 text-center text-sm text-gray-500">{!data.roster.length ? "No active attendees are on the roster yet." : data.roster.some((attendee) => !data.attendanceMap[attendee.id]) ? "No unmarked attendees match your search." : "Everyone on the roster has an attendance status for this gathering and date."}</p>}
-              </div>
-              <button type="submit" disabled={!selectedRosterIds.length || isBusy} className="mt-4 min-h-12 w-full rounded-xl bg-green-700 px-4 text-base font-bold text-white shadow-sm hover:bg-green-800 disabled:cursor-not-allowed disabled:opacity-50 sm:w-auto">{isBusy ? "Saving…" : `✓ Mark ${selectedRosterIds.length || "selected"} present`}</button>
-            </Form>
-          </PortalSection>
-        </div>
-        <PortalSection>
-          <h2 className="text-lg font-bold text-gray-900">Quick registration</h2><p className="mb-4 mt-1 text-sm leading-5 text-gray-500">Add a roster profile first. Email is optional; Adults and Young Professionals with an email receive a username and one-time setup link.</p>
+            </> : matches.length ? matches.map((match) => <button key={match.id} type="button" aria-pressed={selectedId === match.id} onClick={() => { setSelectedId(match.id); const params = new URLSearchParams({ q: query.trim(), selected: match.id, date, type, lookup: "1" }); searcher.load(`/portal/attendance-entry?${params}`); }} className={`flex min-h-14 w-full flex-col items-start gap-0.5 border-b border-gray-100 px-4 py-2 text-left last:border-b-0 hover:bg-red-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-red-700 ${selectedId === match.id ? "bg-red-50" : "bg-white"}`}><span className="font-semibold text-gray-900">{match.firstName} {match.lastName}</span><span className="text-xs text-gray-600">{categoryName[match.categoryAtTime] ?? match.categoryAtTime} · {match.cellGroupAtTime} · {match.cellLeaderAtTime} · {match.status ?? "Unmarked"}</span></button>) : <div className="bg-white px-4 py-3"><p role="status" className="text-sm text-gray-600">No active match for “{query.trim()}”.</p><a href="#quick-registration" className="mt-2 inline-flex min-h-10 items-center font-semibold text-red-700 underline underline-offset-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700">Add a new attendee</a></div>}
+          </div> : <p className="mt-2 text-sm text-gray-500">Suggestions show category, cell group, leader, and attendance status. Select a person to confirm before marking.</p>}
+        </PortalSection>
+
+        {selectedProfile ? <PortalSection className="border-red-100 bg-red-50/40 xl:col-start-1 xl:row-start-2">
+          <div className="flex flex-wrap items-start justify-between gap-2"><div><p className="text-xs font-bold uppercase tracking-wider text-red-700">Selected attendee</p><h2 className="mt-1 text-xl font-bold text-gray-900">{selectedProfile.firstName} {selectedProfile.lastName}</h2><p className="mt-1 text-sm text-gray-700">{categoryName[selectedProfile.categoryAtTime] ?? selectedProfile.categoryAtTime} · {selectedProfile.cellGroupAtTime} · {selectedProfile.cellLeaderAtTime}</p><p className="mt-1 text-sm font-semibold text-gray-700">Current status: {displayedSelectedStatus ?? "Unmarked"}</p></div><button type="button" onClick={() => { setSelectedId(""); setQuery(""); }} className="min-h-10 rounded-lg px-3 text-sm font-semibold text-gray-600 hover:bg-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700">Change</button></div>
+          {"linkedUser" in selectedProfile && selectedProfile.linkedUser?.role === "ATTENDEE" && !selectedProfile.linkedUser.isEmailVerified ? <Form method="post" className="mt-4"><input type="hidden" name="intent" value="resend-setup" /><input type="hidden" name="attendeeProfileId" value={selectedProfile.id} /><button className={portalButtonClasses({ variant: "secondary", className: "min-h-10" })}>Resend account setup email</button></Form> : null}
+          <Form method="post" className="mt-4 grid grid-cols-2 gap-3"><input type="hidden" name="intent" value="mark" /><input type="hidden" name="attendeeProfileId" value={selectedProfile.id} /><input type="hidden" name="date" value={date} /><input type="hidden" name="type" value={type} /><button name="status" value="PRESENT" disabled={isSubmitting} className="min-h-14 rounded-xl bg-green-700 px-4 text-base font-bold text-white shadow-sm hover:bg-green-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-green-700 focus-visible:ring-offset-2 disabled:opacity-60">✓ Present</button><button name="status" value="ABSENT" disabled={isSubmitting} className="min-h-14 rounded-xl border border-gray-300 bg-white px-4 text-base font-bold text-gray-800 hover:bg-gray-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-gray-700 focus-visible:ring-offset-2 disabled:opacity-60">Absent</button></Form>
+          {displayedSelectedStatus ? <Form method="post" className="mt-2"><input type="hidden" name="intent" value="clear" /><input type="hidden" name="attendeeProfileId" value={selectedProfile.id} /><input type="hidden" name="date" value={date} /><input type="hidden" name="type" value={type} /><button disabled={isSubmitting} className="min-h-10 rounded-lg px-3 text-sm font-semibold text-gray-600 hover:bg-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700">Return to unmarked</button></Form> : null}
+        </PortalSection> : null}
+
+        <PortalSection id="quick-registration" className="xl:col-start-2 xl:row-start-1 xl:row-span-2">
+          <h2 className="text-lg font-bold text-gray-900">Quick registration</h2><p className="mb-4 mt-1 text-sm leading-5 text-gray-600">Add a roster profile first. Email is optional; Adults and Young Professionals with an email receive a username and one-time setup link.</p>
           <Form method="post" className="grid gap-3"><input type="hidden" name="intent" value="create" />
             <label className="grid gap-1 text-sm font-semibold text-gray-700">First name<input name="firstName" required maxLength={50} autoComplete="given-name" className="min-h-12 rounded-xl border border-gray-300 px-3 font-normal" /></label>
             <label className="grid gap-1 text-sm font-semibold text-gray-700">Last name<input name="lastName" required maxLength={50} autoComplete="family-name" className="min-h-12 rounded-xl border border-gray-300 px-3 font-normal" /></label>
             <label className="grid gap-1 text-sm font-semibold text-gray-700">Category<select name="category" required defaultValue="" className="min-h-12 rounded-xl border border-gray-300 bg-white px-3 font-normal"><option value="" disabled>Select category</option><option value="ADULT">Adult</option><option value="YOUNG_PROFESSIONAL">Young Professional</option><option value="KIDS">Kids</option></select></label>
             <label className="grid gap-1 text-sm font-semibold text-gray-700">Cell leader / group <select name="cellGroupId" defaultValue="" className="min-h-12 rounded-xl border border-gray-300 bg-white px-3 font-normal"><option value="">Unassigned</option>{data.groups.map((group) => <option key={group.id} value={group.id}>{group.leaderName} · {group.name}</option>)}</select></label>
-            <label className="grid gap-1 text-sm font-semibold text-gray-700">Email <span className="text-xs font-normal text-gray-500">Optional. Leave blank for roster-only access.</span><input name="email" type="email" autoComplete="email" className="min-h-12 rounded-xl border border-gray-300 px-3 font-normal" /></label>
-            <label className="grid gap-1 text-sm font-semibold text-gray-700">Guardian <span className="text-xs font-normal text-gray-500">Optional, for a child’s roster record.</span><select name="guardianProfileId" defaultValue="" className="min-h-12 rounded-xl border border-gray-300 bg-white px-3 font-normal"><option value="">No guardian</option>{data.guardians.map((guardian) => <option key={guardian.id} value={guardian.id}>{guardian.firstName} {guardian.lastName}</option>)}</select></label>
+            <label className="grid gap-1 text-sm font-semibold text-gray-700">Email <span className="text-xs font-normal text-gray-600">Optional. Leave blank for roster-only access.</span><input name="email" type="email" autoComplete="email" className="min-h-12 rounded-xl border border-gray-300 px-3 font-normal" /></label>
+            <label className="grid gap-1 text-sm font-semibold text-gray-700">Guardian <span className="text-xs font-normal text-gray-600">Optional, for a child’s roster record.</span><select name="guardianProfileId" defaultValue="" className="min-h-12 rounded-xl border border-gray-300 bg-white px-3 font-normal"><option value="">No guardian</option>{data.guardians.map((guardian) => <option key={guardian.id} value={guardian.id}>{guardian.firstName} {guardian.lastName}</option>)}</select></label>
             <button disabled={isSubmitting} className={portalButtonClasses({ className: "mt-1 min-h-12" })}>{isSubmitting ? "Saving…" : "Create attendee profile"}</button>
           </Form>
           {result && "created" in result && result.username && !result.inviteSent ? <Form method="post" className="mt-3"><input type="hidden" name="intent" value="resend-setup" /><input type="hidden" name="attendeeProfileId" value={result.created.id} /><button className={portalButtonClasses({ variant: "secondary", className: "w-full" })}>Retry setup email</button></Form> : null}
+        </PortalSection>
+
+        <PortalSection className={`xl:col-start-1 ${selectedProfile ? "xl:row-start-3" : "xl:row-start-2"}`}>
+          <div className="flex flex-col gap-3">
+            <div><h2 className="text-lg font-bold text-gray-900">Attendance roster</h2><p className="mt-1 text-sm text-gray-600">{filteredRoster.length} attendee{filteredRoster.length === 1 ? "" : "s"} shown for {type === "SUNDAY_SERVICE" ? "Sunday Service" : "Cell Group"} on {date}.</p></div>
+            <label className="grid gap-1 text-sm font-semibold text-gray-700">Search roster<input value={rosterQuery} onChange={(event) => setRosterQuery(event.target.value)} placeholder="Name, category, group, or leader" className="min-h-11 rounded-xl border border-gray-300 px-3 font-normal focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700" /></label>
+            <div className="grid gap-2 sm:grid-cols-3">
+              <label className="grid gap-1 text-sm font-semibold text-gray-700">Status<select value={statusFilter} onChange={(event) => setStatusFilter(event.target.value)} className="min-h-11 rounded-xl border border-gray-300 bg-white px-3"><option value="UNMARKED">Unmarked</option><option value="ALL">All statuses</option><option value="PRESENT">Present</option><option value="ABSENT">Absent</option></select></label>
+              <label className="grid gap-1 text-sm font-semibold text-gray-700">Category<select value={categoryFilter} onChange={(event) => setCategoryFilter(event.target.value)} className="min-h-11 rounded-xl border border-gray-300 bg-white px-3"><option value="">All categories</option>{CATEGORIES.map((category) => <option key={category} value={category}>{categoryName[category]}</option>)}</select></label>
+              <label className="grid gap-1 text-sm font-semibold text-gray-700">Cell group<select value={cellGroupFilter} onChange={(event) => setCellGroupFilter(event.target.value)} className="min-h-11 rounded-xl border border-gray-300 bg-white px-3"><option value="">All groups</option><option value="unassigned">Unassigned</option>{data.groups.map((group) => <option key={group.id} value={group.id}>{group.name}</option>)}</select></label>
+            </div>
+          </div>
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-y border-gray-100 py-3">
+            <label className="inline-flex min-h-10 items-center gap-2 text-sm font-semibold text-gray-700"><input type="checkbox" checked={allVisibleRosterSelected} onChange={toggleVisibleRoster} disabled={!filteredRoster.length || isBusy} className="h-4 w-4 rounded border-gray-300 text-red-700 focus:ring-2 focus:ring-red-700" />Select all visible ({filteredRoster.length})</label>
+            <span className="text-sm text-gray-600" aria-live="polite">{selectedRosterIds.length} selected</span>
+          </div>
+          <Form method="post" className="mt-2">
+            <input type="hidden" name="date" value={date} />
+            <input type="hidden" name="type" value={type} />
+            <div className="max-h-[32rem] divide-y divide-gray-100 overflow-y-auto">
+              {filteredRoster.length ? filteredRoster.map((attendee) => <label key={attendee.id} className="flex min-h-16 cursor-pointer items-center gap-3 px-1 py-2 hover:bg-gray-50 focus-within:bg-red-50">
+                <input type="checkbox" name="attendeeProfileIds" value={attendee.id} checked={selectedRosterSet.has(attendee.id)} onChange={() => setSelectedRosterIds((current) => current.includes(attendee.id) ? current.filter((id) => id !== attendee.id) : [...current, attendee.id])} disabled={isBusy} className="h-4 w-4 shrink-0 rounded border-gray-300 text-red-700 focus:ring-2 focus:ring-red-700" />
+                <span className="min-w-0 flex-1"><span className="block truncate font-semibold text-gray-900">{attendee.firstName} {attendee.lastName}</span><span className="block truncate text-xs text-gray-600">{categoryName[attendee.categoryAtTime] ?? attendee.categoryAtTime} · {attendee.cellGroupAtTime} · {attendee.cellLeaderAtTime}</span></span>
+                <span className={`shrink-0 rounded-full px-2.5 py-1 text-xs font-bold ${attendee.status === "PRESENT" ? "bg-green-100 text-green-800" : attendee.status === "ABSENT" ? "bg-red-100 text-red-800" : "bg-gray-100 text-gray-700"}`}>{attendee.status ?? "Unmarked"}</span>
+              </label>) : <p role="status" className="py-8 text-center text-sm text-gray-600">{!data.roster.length ? "No active attendees are on the roster yet." : statusFilter === "UNMARKED" && !normalizedRosterQuery && !categoryFilter && !cellGroupFilter ? "Everyone has been marked for this gathering and date." : "No attendees match these filters."}</p>}
+            </div>
+            <div className="mt-4 grid gap-2 sm:grid-cols-3">
+              <button type="submit" name="intent" value="bulk-mark-present" disabled={!selectedRosterIds.length || isBusy || date > data.today} className="min-h-12 rounded-xl bg-green-700 px-3 text-sm font-bold text-white hover:bg-green-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-green-700 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50">Mark present</button>
+              <button type="submit" name="intent" value="bulk-mark-absent" disabled={!selectedRosterIds.length || isBusy || date > data.today} className="min-h-12 rounded-xl border border-gray-300 bg-white px-3 text-sm font-bold text-gray-800 hover:bg-gray-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-gray-700 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50">Mark absent</button>
+              <button type="submit" name="intent" value="bulk-clear" disabled={!selectedRosterIds.length || isBusy || date > data.today} onClick={(event) => { if (!window.confirm(`Return ${selectedRosterIds.length} selected attendee${selectedRosterIds.length === 1 ? "" : "s"} to unmarked?`)) event.preventDefault(); }} className="min-h-12 rounded-xl border border-amber-300 bg-white px-3 text-sm font-bold text-amber-900 hover:bg-amber-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-700 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50">Unmark</button>
+            </div>
+          </Form>
         </PortalSection>
       </div>
     </PortalPage>
