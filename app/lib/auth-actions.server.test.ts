@@ -16,6 +16,8 @@ describe("handleLoginSubmission", () => {
               id: "user_1",
               email: "user@example.com",
               phone: null,
+              isEmailVerified: false,
+              mustChangePassword: false,
               passwordHash: "hashed",
               firstName: "Jane",
               lastName: "Doe",
@@ -39,6 +41,39 @@ describe("handleLoginSubmission", () => {
     expect(result.headers.get("Location")).toBe("/portal/dashboard");
     expect(result.headers.get("Set-Cookie")).toBe("session=value");
     expect(createSession).toHaveBeenCalledWith("user_1");
+  });
+
+  it("requires attendee starter-password users to choose a personal password first", async () => {
+    const createSession = vi.fn().mockResolvedValue({ sessionId: "session_2", cookie: "session=value" });
+    const result = await handleLoginSubmission(
+      { identifier: "jane.doe", password: "JesusChrist" },
+      {
+        db: {
+          user: {
+            findFirst: vi.fn().mockResolvedValue({
+              id: "user_2",
+              email: null,
+              username: "jane.doe",
+              phone: null,
+              mustChangePassword: true,
+              passwordHash: "hashed",
+              firstName: "Jane",
+              lastName: "Doe",
+              age: null,
+              gender: null,
+              birthday: null,
+            }),
+          },
+        },
+        verifyPassword: vi.fn().mockResolvedValue(true),
+        createSession,
+      },
+    );
+
+    expect(result).toBeInstanceOf(Response);
+    if (!(result instanceof Response)) throw new Error("Expected a redirect response");
+    expect(result.headers.get("Location")).toBe("/auth/first-login-password");
+    expect(createSession).toHaveBeenCalledWith("user_2");
   });
 });
 

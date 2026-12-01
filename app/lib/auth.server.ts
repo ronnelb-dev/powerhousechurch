@@ -17,6 +17,7 @@ export const lucia = new Lucia(adapter, {
       lastName: attributes.lastName,
       role: attributes.role,
       cellGroupId: attributes.cellGroupId,
+      mustChangePassword: attributes.mustChangePassword,
     };
   },
 });
@@ -31,6 +32,7 @@ declare module "lucia" {
       lastName: string;
       role: "ADMIN" | "CELL_LEADER" | "USHER" | "MEMBER" | "ATTENDEE" | "YOUNG";
       cellGroupId: string | null;
+      mustChangePassword: boolean;
     };
   }
 }
@@ -58,6 +60,12 @@ export async function requireApiUser(request: Request) {
   if (!user || !session) {
     throw Response.json({ error: "Authentication required." }, { status: 401 });
   }
+  if (user.mustChangePassword) {
+    throw Response.json(
+      { error: "Change your starter password before using the API.", code: "PASSWORD_CHANGE_REQUIRED" },
+      { status: 403 },
+    );
+  }
   return { user, session };
 }
 
@@ -70,6 +78,12 @@ export async function requireUser(request: Request) {
     throw new Response(null, {
       status: 302,
       headers: { Location: "/auth/login" },
+    });
+  }
+  if (user.mustChangePassword && new URL(request.url).pathname !== "/auth/first-login-password") {
+    throw new Response(null, {
+      status: 302,
+      headers: { Location: "/auth/first-login-password" },
     });
   }
   return { user, session };

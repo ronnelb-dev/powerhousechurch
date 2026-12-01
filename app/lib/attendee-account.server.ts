@@ -1,14 +1,9 @@
-import { createHash, randomBytes } from "node:crypto";
 import { db } from "~/lib/db.server";
 import { hashPassword } from "~/lib/password-hash.server";
-import { sendAttendeeAccountSetupEmail } from "~/lib/email.server";
 import { attendeeUsernameBase } from "~/lib/attendee-username";
 
+export const ATTENDEE_STARTER_PASSWORD = "JesusChrist";
 const USERNAME_MAX_LENGTH = 40;
-
-function hashToken(token: string) {
-  return createHash("sha256").update(token).digest("hex");
-}
 
 export async function createAttendeeProfile({
   firstName,
@@ -17,7 +12,6 @@ export async function createAttendeeProfile({
   cellGroupId,
   guardianProfileId,
   email,
-  appOrigin,
 }: {
   firstName: string;
   lastName: string;
@@ -25,14 +19,8 @@ export async function createAttendeeProfile({
   cellGroupId: string | null;
   guardianProfileId: string | null;
   email: string | null;
-  appOrigin: string;
 }) {
   const normalizedEmail = email?.trim().toLowerCase() || null;
-  const shouldCreateLogin = category !== "KIDS" && Boolean(normalizedEmail);
-  if (shouldCreateLogin && (!process.env.RESEND_API_KEY || !process.env.EMAIL_FROM)) {
-    throw new Error("Account setup email is not configured. Save this person as a roster-only attendee or configure RESEND_API_KEY and EMAIL_FROM.");
-  }
-
   if (normalizedEmail) {
     const existingUser = await db.user.findUnique({
       where: { email: normalizedEmail },
@@ -43,15 +31,9 @@ export async function createAttendeeProfile({
     }
   }
 
-  if (!shouldCreateLogin) {
+  if (category === "KIDS") {
     const attendee = await db.attendeeProfile.create({
-      data: {
-        firstName,
-        lastName,
-        category,
-        cellGroupId,
-        guardianProfileId,
-      },
+      data: { firstName, lastName, category, cellGroupId, guardianProfileId },
       select: {
         id: true,
         firstName: true,
@@ -61,74 +43,54 @@ export async function createAttendeeProfile({
         guardianProfileId: true,
       },
     });
-    return { attendee, username: null, inviteSent: false };
+    return { attendee, username: null, starterPassword: null };
   }
 
   const baseUsername = attendeeUsernameBase(firstName, lastName);
-  const randomPassword = randomBytes(48).toString("base64url");
-  const passwordHash = await hashPassword(randomPassword);
-  const setupToken = randomBytes(32).toString("hex");
-  const tokenHash = hashToken(setupToken);
-
+  const passwordHash = await hashPassword(ATTENDEE_STARTER_PASSWORD);
   let created: Awaited<ReturnType<typeof db.$transaction>> | null = null;
   let username = baseUsername;
+
   for (let suffix = 1; suffix <= 1000; suffix += 1) {
-    username = suffix === 1 ? baseUsername : `${baseUsername.slice(0, USERNAME_MAX_LENGTH - String(suffix).length)}${suffix}`;
+    username = suffix === 1
+      ? baseUsername
+      : `${baseUsername.slice(0, USERNAME_MAX_LENGTH - String(suffix).length)}${suffix}`;
     if (await db.user.findUnique({ where: { username }, select: { id: true } })) continue;
 
     try {
-      created = await db.$transaction(async (transaction) => {
-        const user = await transaction.user.create({
-          data: {
-            firstName,
-            lastName,
-            email: normalizedEmail,
-            username,
-            passwordHash,
-            age: null,
-            gender: null,
-            birthday: null,
-            role: "ATTENDEE",
-            isEmailVerified: false,
-            cellGroupId,
-            attendeeProfile: {
-              create: {
-                firstName,
-                lastName,
-                category,
-                cellGroupId,
-                guardianProfileId,
-              },
+      created = await db.$transaction(async (transaction) => transaction.user.create({
+        data: {
+          firstName,
+          lastName,
+          email: normalizedEmail,
+          username,
+          passwordHash,
+          age: null,
+          gender: null,
+          birthday: null,
+          role: "ATTENDEE",
+          isEmailVerified: true,
+          mustChangePassword: true,
+          cellGroupId,
+          attendeeProfile: {
+            create: { firstName, lastName, category, cellGroupId, guardianProfileId },
+          },
+        },
+        select: {
+          id: true,
+          username: true,
+          attendeeProfile: {
+            select: {
+              id: true,
+              firstName: true,
+              lastName: true,
+              category: true,
+              cellGroupId: true,
+              guardianProfileId: true,
             },
           },
-          select: {
-            id: true,
-            firstName: true,
-            lastName: true,
-            email: true,
-            username: true,
-            attendeeProfile: {
-              select: {
-                id: true,
-                firstName: true,
-                lastName: true,
-                category: true,
-                cellGroupId: true,
-                guardianProfileId: true,
-              },
-            },
-          },
-        });
-        await transaction.passwordResetToken.create({
-          data: {
-            userId: user.id,
-            tokenHash,
-            purpose: "ACCOUNT_SETUP",
-            expiresAt: new Date(Date.now() + 60 * 60 * 1000),
-          },
-        });
-        return user;
-      });
+        },
+      }));
       break;
     } catch (error) {
       if (isUniqueConstraintError(error, "username")) continue;
@@ -141,11 +103,7 @@ export async function createAttendeeProfile({
   }
 
   const user = created as {
-    id: string;
-    firstName: string;
-    lastName: string;
-    email: string | null;
-    username: string | null;
+    username: string;
     attendeeProfile: {
       id: string;
       firstName: string;
@@ -155,77 +113,49 @@ export async function createAttendeeProfile({
       guardianProfileId: string | null;
     };
   };
-  const setupUrl = new URL(`/auth/reset-password?token=${setupToken}`, appOrigin).toString();
-  let inviteSent = false;
-  try {
-    await sendAttendeeAccountSetupEmail({
-      toEmail: user.email!,
-      recipientName: `${user.firstName} ${user.lastName}`.trim(),
-      username: user.username!,
-      setupUrl,
-    });
-    inviteSent = true;
-  } catch (error) {
-    console.error("[attendee-account] Setup email could not be sent:", error);
-  }
-
   return {
     attendee: user.attendeeProfile,
     username: user.username,
-    inviteSent,
+    starterPassword: ATTENDEE_STARTER_PASSWORD,
   };
 }
 
-export async function resendAttendeeSetupEmail({
-  attendeeProfileId,
-  appOrigin,
-}: {
-  attendeeProfileId: string;
-  appOrigin: string;
-}) {
+export async function resetAttendeeStarterPassword(attendeeProfileId: string) {
   const attendee = await db.attendeeProfile.findUnique({
     where: { id: attendeeProfileId },
     select: {
+      id: true,
       firstName: true,
       lastName: true,
-      linkedUser: {
-        select: {
-          id: true,
-          email: true,
-          username: true,
-          role: true,
-          isEmailVerified: true,
-        },
+      isActive: true,
+      linkedUser: { select: { id: true, role: true, username: true, isActive: true } },
+    },
+  });
+  if (!attendee?.isActive || !attendee.linkedUser || !attendee.linkedUser.isActive || attendee.linkedUser.role !== "ATTENDEE" || !attendee.linkedUser.username) {
+    throw new Error("This attendee has no eligible portal login.");
+  }
+
+  const passwordHash = await hashPassword(ATTENDEE_STARTER_PASSWORD);
+  await db.$transaction(async (transaction) => {
+    await transaction.user.update({
+      where: { id: attendee.linkedUser!.id },
+      data: {
+        passwordHash,
+        mustChangePassword: true,
+        isEmailVerified: true,
       },
-    },
-  });
-  if (!attendee?.linkedUser || attendee.linkedUser.role !== "ATTENDEE" || !attendee.linkedUser.email || !attendee.linkedUser.username) {
-    throw new Error("This attendee has no eligible login account.");
-  }
-  if (attendee.linkedUser.isEmailVerified) {
-    throw new Error("This account is already set up.");
-  }
-  if (!process.env.RESEND_API_KEY || !process.env.EMAIL_FROM) {
-    throw new Error("Account setup email is not configured.");
-  }
-
-  const setupToken = randomBytes(32).toString("hex");
-  await db.passwordResetToken.deleteMany({ where: { userId: attendee.linkedUser.id } });
-  await db.passwordResetToken.create({
-    data: {
-      userId: attendee.linkedUser.id,
-      tokenHash: hashToken(setupToken),
-      purpose: "ACCOUNT_SETUP",
-      expiresAt: new Date(Date.now() + 60 * 60 * 1000),
-    },
+    });
+    await transaction.session.deleteMany({ where: { userId: attendee.linkedUser!.id } });
+    await transaction.passwordResetToken.deleteMany({ where: { userId: attendee.linkedUser!.id } });
   });
 
-  await sendAttendeeAccountSetupEmail({
-    toEmail: attendee.linkedUser.email,
-    recipientName: `${attendee.firstName} ${attendee.lastName}`.trim(),
+  return {
+    attendeeId: attendee.id,
+    firstName: attendee.firstName,
+    lastName: attendee.lastName,
     username: attendee.linkedUser.username,
-    setupUrl: new URL(`/auth/reset-password?token=${setupToken}`, appOrigin).toString(),
-  });
+    starterPassword: ATTENDEE_STARTER_PASSWORD,
+  };
 }
 
 function isUniqueConstraintError(error: unknown, field: string) {

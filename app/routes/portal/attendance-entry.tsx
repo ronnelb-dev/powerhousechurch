@@ -12,7 +12,7 @@ import {
 import type { MetaFunction } from "react-router";
 import { requireUser } from "~/lib/auth.server";
 import { db } from "~/lib/db.server";
-import { createAttendeeProfile, resendAttendeeSetupEmail } from "~/lib/attendee-account.server";
+import { createAttendeeProfile, resetAttendeeStarterPassword } from "~/lib/attendee-account.server";
 import { recordAdminAuditEvent } from "~/lib/admin-audit.server";
 import { updateAttendanceRecords, type AttendanceStatus, type AttendanceType } from "~/lib/attendance.server";
 import { calendarDateToUtc, getChurchCalendarDate, isCalendarDate } from "~/lib/calendar-date";
@@ -34,7 +34,7 @@ type AttendanceEntryProfile = {
   category: string | null;
   cellGroupId: string | null;
   guardianProfileId: string | null;
-  linkedUser: { username: string | null; isEmailVerified: boolean; role: string } | null;
+  linkedUser: { username: string | null; role: string } | null;
   cellGroup: { id: string; name: string; leaderId: string } | null;
 };
 
@@ -74,7 +74,7 @@ export async function loader({ request }: LoaderFunctionArgs) {
       take: 10,
       orderBy: [{ lastName: "asc" }, { firstName: "asc" }],
       select: { id: true, firstName: true, lastName: true, category: true, cellGroupId: true, guardianProfileId: true,
-        linkedUser: { select: { username: true, isEmailVerified: true, role: true } },
+        linkedUser: { select: { username: true, role: true } },
         cellGroup: { select: { id: true, name: true, leaderId: true } } },
     }) : Promise.resolve([]),
     selectedId ? db.attendeeProfile.findFirst({
@@ -82,7 +82,7 @@ export async function loader({ request }: LoaderFunctionArgs) {
       select: { id: true, firstName: true, lastName: true, category: true, cellGroupId: true,
         guardianProfileId: true,
         cellGroup: { select: { id: true, name: true, leaderId: true } },
-        linkedUser: { select: { username: true, isEmailVerified: true, role: true } } },
+        linkedUser: { select: { username: true, role: true } } },
     }) : Promise.resolve(null),
     db.cellGroup.findMany({
       where: { isActive: true },
@@ -105,7 +105,7 @@ export async function loader({ request }: LoaderFunctionArgs) {
         category: true,
         cellGroupId: true,
         guardianProfileId: true,
-        linkedUser: { select: { username: true, isEmailVerified: true, role: true } },
+        linkedUser: { select: { username: true, role: true } },
         cellGroup: { select: { id: true, name: true, leaderId: true } },
       },
     }) : Promise.resolve([]),
@@ -145,6 +145,7 @@ export async function loader({ request }: LoaderFunctionArgs) {
   };
   return {
     q,
+    isAdmin: user.role === "ADMIN",
     matches: matches.map(withDetails),
     selected: selected ? withDetails(selected) : null,
     groups: groups.map((group) => ({ ...group, leaderName: leaderNames.get(group.leaderId) ?? "Cell leader" })),
@@ -187,7 +188,6 @@ export async function action({ request }: ActionFunctionArgs) {
     try {
       const created = await createAttendeeProfile({
         firstName, lastName, category: category as (typeof CATEGORIES)[number], cellGroupId, guardianProfileId, email: email || null,
-        appOrigin: new URL(request.url).origin,
       });
       const group = cellGroupId ? await db.cellGroup.findUnique({ where: { id: cellGroupId }, select: { name: true, leaderId: true } }) : null;
       const leader = group ? await db.user.findUnique({ where: { id: group.leaderId }, select: { firstName: true, lastName: true } }) : null;
@@ -197,7 +197,7 @@ export async function action({ request }: ActionFunctionArgs) {
           ...created.attendee,
           cellGroupId,
           guardianProfileId,
-          linkedUser: created.username ? { username: created.username, isEmailVerified: false, role: "ATTENDEE" } : null,
+          linkedUser: created.username ? { username: created.username, role: "ATTENDEE" } : null,
           cellGroup: group ? { id: cellGroupId!, name: group.name, leaderId: group.leaderId } : null,
           categoryAtTime: categoryName[created.attendee.category ?? ""] ?? "Unclassified",
           cellGroupAtTime: group?.name ?? "Unassigned",
@@ -207,20 +207,31 @@ export async function action({ request }: ActionFunctionArgs) {
           status: null,
         },
         username: created.username,
-        inviteSent: created.inviteSent,
+        starterPassword: created.starterPassword,
       };
     } catch (error) {
       return { error: error instanceof Error ? error.message : "Could not create this attendee. Please try again." };
     }
   }
 
-  if (intent === "resend-setup") {
+  if (intent === "reset-starter-password") {
+    if (user.role !== "ADMIN") throw new Response("Forbidden", { status: 403 });
     const attendeeProfileId = String(form.get("attendeeProfileId") ?? "");
     try {
-      await resendAttendeeSetupEmail({ attendeeProfileId, appOrigin: new URL(request.url).origin });
-      return { notice: "Account setup email sent." };
+      const credential = await resetAttendeeStarterPassword(attendeeProfileId);
+      await recordAdminAuditEvent({
+        request,
+        actorId: user.id,
+        actorRole: user.role,
+        action: "attendee.account.reset",
+        entityType: "attendeeProfile",
+        entityId: credential.attendeeId,
+        summary: `Reset portal password for ${credential.firstName} ${credential.lastName}`,
+        details: { username: credential.username },
+      });
+      return { credential };
     } catch (error) {
-      return { error: error instanceof Error ? error.message : "Could not send the setup email." };
+      return { error: error instanceof Error ? error.message : "Could not reset this attendee account." };
     }
   }
 
@@ -409,10 +420,11 @@ export default function AttendanceEntryPage() {
   return (
     <PortalPage>
       <PortalHeader eyebrow="Usher & Admin" title="Attendance & Check-in" subtitle="Find an existing attendee or register someone new. Creating a profile never marks attendance; choose Present or Absent after selecting a person." />
-      {result && "error" in result ? <p role="alert" className="mb-4 rounded-xl border border-red-200 bg-red-50 p-3 text-sm text-red-800">{result.error}</p> : null}
-      {result && "notice" in result ? <p role="status" className="mb-4 rounded-xl border border-green-200 bg-green-50 p-3 text-sm text-green-800">{result.notice}</p> : null}
-      {result && "marked" in result ? <p role="status" className="mb-4 rounded-xl border border-green-200 bg-green-50 p-3 text-sm text-green-800">{result.marked}</p> : null}
-      {result && "created" in result && result.created ? <p role="status" className="mb-4 rounded-xl border border-blue-200 bg-blue-50 p-3 text-sm text-blue-900">Profile created for {result.created.firstName} {result.created.lastName}. {result.username ? `Username: ${result.username}. ${result.inviteSent ? "Setup email sent." : "Setup email could not be sent; you can resend it below."}` : "No portal login was created."} Select Present or Absent below to record attendance.</p> : null}
+      {result && "error" in result && typeof result.error === "string" ? <p role="alert" className="mb-4 rounded-xl border border-red-200 bg-red-50 p-3 text-sm text-red-800">{result.error}</p> : null}
+      {result && "notice" in result && typeof result.notice === "string" ? <p role="status" className="mb-4 rounded-xl border border-green-200 bg-green-50 p-3 text-sm text-green-800">{result.notice}</p> : null}
+      {result && "marked" in result && typeof result.marked === "string" ? <p role="status" className="mb-4 rounded-xl border border-green-200 bg-green-50 p-3 text-sm text-green-800">{result.marked}</p> : null}
+      {result && "created" in result && result.created ? <div role="status" className="mb-4 rounded-xl border border-blue-200 bg-blue-50 p-4 text-sm text-blue-950"><p className="font-semibold">Profile created for {result.created.firstName} {result.created.lastName}.</p>{result.username && result.starterPassword ? <dl className="mt-2 grid gap-1 sm:grid-cols-2"><div><dt className="text-xs font-semibold uppercase tracking-wide text-blue-800">Username</dt><dd className="font-mono">{result.username}</dd></div><div><dt className="text-xs font-semibold uppercase tracking-wide text-blue-800">Starter password</dt><dd className="font-mono">{result.starterPassword}</dd></div></dl> : <p className="mt-1">Kids profiles are roster-only and do not have portal logins.</p>}{result.username ? <p className="mt-2">Share these credentials with the attendee. They must choose a personal password before using the portal.</p> : null}<p className="mt-2">Select Present or Absent below to record attendance.</p></div> : null}
+      {result && "credential" in result && result.credential ? <div role="status" className="mb-4 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-950"><p className="font-semibold">Starter password reset for {result.credential.firstName} {result.credential.lastName}.</p><dl className="mt-2 grid gap-1 sm:grid-cols-2"><div><dt className="text-xs font-semibold uppercase tracking-wide text-amber-800">Username</dt><dd className="font-mono">{result.credential.username}</dd></div><div><dt className="text-xs font-semibold uppercase tracking-wide text-amber-800">Starter password</dt><dd className="font-mono">{result.credential.starterPassword}</dd></div></dl><p className="mt-2">Share these credentials with the attendee. They must choose a personal password before using the portal.</p></div> : null}
       <PortalSection className="mb-5">
         <div className="grid gap-3 sm:grid-cols-2">
           <label className="grid gap-1 text-sm font-semibold text-gray-700">Gathering<select value={type} disabled={isBusy} onChange={(event) => updateAttendanceFilters(date, event.target.value as AttendanceType)} className="min-h-12 rounded-xl border border-gray-300 bg-white px-3 disabled:opacity-60"><option value="SUNDAY_SERVICE">Sunday Service</option><option value="CELL_GROUP">Cell Group</option></select></label>
@@ -440,23 +452,22 @@ export default function AttendanceEntryPage() {
 
         {selectedProfile ? <PortalSection className="border-red-100 bg-red-50/40 xl:col-start-1 xl:row-start-2">
           <div className="flex flex-wrap items-start justify-between gap-2"><div><p className="text-xs font-bold uppercase tracking-wider text-red-700">Selected attendee</p><h2 className="mt-1 text-xl font-bold text-gray-900">{selectedProfile.firstName} {selectedProfile.lastName}</h2><p className="mt-1 text-sm text-gray-700">{categoryName[selectedProfile.categoryAtTime] ?? selectedProfile.categoryAtTime} · {selectedProfile.cellGroupAtTime} · {selectedProfile.cellLeaderAtTime}</p><p className="mt-1 text-sm font-semibold text-gray-700">Current status: {displayedSelectedStatus ?? "Unmarked"}</p></div><button type="button" onClick={() => { setSelectedId(""); setQuery(""); }} className="min-h-10 rounded-lg px-3 text-sm font-semibold text-gray-600 hover:bg-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700">Change</button></div>
-          {"linkedUser" in selectedProfile && selectedProfile.linkedUser?.role === "ATTENDEE" && !selectedProfile.linkedUser.isEmailVerified ? <Form method="post" className="mt-4"><input type="hidden" name="intent" value="resend-setup" /><input type="hidden" name="attendeeProfileId" value={selectedProfile.id} /><button className={portalButtonClasses({ variant: "secondary", className: "min-h-10" })}>Resend account setup email</button></Form> : null}
+          {"linkedUser" in selectedProfile && selectedProfile.linkedUser?.role === "ATTENDEE" ? <div className="mt-4 rounded-xl border border-gray-200 bg-white p-3"><p className="text-sm text-gray-700">Portal username: <span className="font-mono font-semibold">{selectedProfile.linkedUser.username ?? "Unavailable"}</span></p>{data.isAdmin ? <Form method="post" className="mt-3"><input type="hidden" name="intent" value="reset-starter-password" /><input type="hidden" name="attendeeProfileId" value={selectedProfile.id} /><button className={portalButtonClasses({ variant: "secondary", className: "min-h-10" })}>Reset to starter password</button><p className="mt-1 text-xs text-gray-500">The attendee will need to choose a new personal password at next sign-in.</p></Form> : null}</div> : null}
           <Form method="post" className="mt-4 grid grid-cols-2 gap-3"><input type="hidden" name="intent" value="mark" /><input type="hidden" name="attendeeProfileId" value={selectedProfile.id} /><input type="hidden" name="date" value={date} /><input type="hidden" name="type" value={type} /><button name="status" value="PRESENT" disabled={isSubmitting} className="min-h-14 rounded-xl bg-green-700 px-4 text-base font-bold text-white shadow-sm hover:bg-green-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-green-700 focus-visible:ring-offset-2 disabled:opacity-60">✓ Present</button><button name="status" value="ABSENT" disabled={isSubmitting} className="min-h-14 rounded-xl border border-gray-300 bg-white px-4 text-base font-bold text-gray-800 hover:bg-gray-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-gray-700 focus-visible:ring-offset-2 disabled:opacity-60">Absent</button></Form>
           {displayedSelectedStatus ? <Form method="post" className="mt-2"><input type="hidden" name="intent" value="clear" /><input type="hidden" name="attendeeProfileId" value={selectedProfile.id} /><input type="hidden" name="date" value={date} /><input type="hidden" name="type" value={type} /><button disabled={isSubmitting} className="min-h-10 rounded-lg px-3 text-sm font-semibold text-gray-600 hover:bg-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700">Return to unmarked</button></Form> : null}
         </PortalSection> : null}
 
         <PortalSection id="quick-registration" className="xl:col-start-2 xl:row-start-1 xl:row-span-2">
-          <h2 className="text-lg font-bold text-gray-900">Quick registration</h2><p className="mb-4 mt-1 text-sm leading-5 text-gray-600">Add a roster profile first. Email is optional; Adults and Young Professionals with an email receive a username and one-time setup link.</p>
+          <h2 className="text-lg font-bold text-gray-900">Quick registration</h2><p className="mb-4 mt-1 text-sm leading-5 text-gray-600">Adults and Young Professionals receive a portal username and shared starter password. Email is optional and can be used as a login identifier. Kids are added to the roster without a portal login.</p>
           <Form method="post" className="grid gap-3"><input type="hidden" name="intent" value="create" />
             <label className="grid gap-1 text-sm font-semibold text-gray-700">First name<input name="firstName" required maxLength={50} autoComplete="given-name" className="min-h-12 rounded-xl border border-gray-300 px-3 font-normal" /></label>
             <label className="grid gap-1 text-sm font-semibold text-gray-700">Last name<input name="lastName" required maxLength={50} autoComplete="family-name" className="min-h-12 rounded-xl border border-gray-300 px-3 font-normal" /></label>
             <label className="grid gap-1 text-sm font-semibold text-gray-700">Category<select name="category" required defaultValue="" className="min-h-12 rounded-xl border border-gray-300 bg-white px-3 font-normal"><option value="" disabled>Select category</option><option value="ADULT">Adult</option><option value="YOUNG_PROFESSIONAL">Young Professional</option><option value="KIDS">Kids</option></select></label>
             <label className="grid gap-1 text-sm font-semibold text-gray-700">Cell leader / group <select name="cellGroupId" defaultValue="" className="min-h-12 rounded-xl border border-gray-300 bg-white px-3 font-normal"><option value="">Unassigned</option>{data.groups.map((group) => <option key={group.id} value={group.id}>{group.leaderName} · {group.name}</option>)}</select></label>
-            <label className="grid gap-1 text-sm font-semibold text-gray-700">Email <span className="text-xs font-normal text-gray-600">Optional. Leave blank for roster-only access.</span><input name="email" type="email" autoComplete="email" className="min-h-12 rounded-xl border border-gray-300 px-3 font-normal" /></label>
+            <label className="grid gap-1 text-sm font-semibold text-gray-700">Email <span className="text-xs font-normal text-gray-600">Optional contact and login identifier for Adults and Young Professionals.</span><input name="email" type="email" autoComplete="email" className="min-h-12 rounded-xl border border-gray-300 px-3 font-normal" /></label>
             <label className="grid gap-1 text-sm font-semibold text-gray-700">Guardian <span className="text-xs font-normal text-gray-600">Optional, for a child’s roster record.</span><select name="guardianProfileId" defaultValue="" className="min-h-12 rounded-xl border border-gray-300 bg-white px-3 font-normal"><option value="">No guardian</option>{data.guardians.map((guardian) => <option key={guardian.id} value={guardian.id}>{guardian.firstName} {guardian.lastName}</option>)}</select></label>
             <button disabled={isSubmitting} className={portalButtonClasses({ className: "mt-1 min-h-12" })}>{isSubmitting ? "Saving…" : "Create attendee profile"}</button>
           </Form>
-          {result && "created" in result && result.username && !result.inviteSent ? <Form method="post" className="mt-3"><input type="hidden" name="intent" value="resend-setup" /><input type="hidden" name="attendeeProfileId" value={result.created.id} /><button className={portalButtonClasses({ variant: "secondary", className: "w-full" })}>Retry setup email</button></Form> : null}
         </PortalSection>
 
         <PortalSection className={`xl:col-start-1 ${selectedProfile ? "xl:row-start-3" : "xl:row-start-2"}`}>

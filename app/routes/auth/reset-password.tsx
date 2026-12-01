@@ -121,9 +121,7 @@ export async function action({ request }: ActionFunctionArgs) {
 
   return {
     success: true,
-    message: result.purpose === "ACCOUNT_SETUP"
-      ? "Your account is set up. You can sign in with your username and new password now."
-      : "Your password has been reset. You can sign in with your new password now.",
+    message: "Your password has been reset. You can sign in with your new password now.",
   } satisfies ActionData;
 }
 

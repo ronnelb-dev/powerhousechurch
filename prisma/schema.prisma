@@ -17,6 +17,7 @@ model User {
   username       String?    @unique
   isEmailVerified Boolean   @default(true)
   emailVerifiedAt DateTime?
+  mustChangePassword Boolean @default(false)
   phone          String?    @unique
   passwordHash   String
   age            Int?

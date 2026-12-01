@@ -127,7 +127,6 @@ export async function action({ request }: { request: Request }) {
       cellGroupId: cellGroupId || null,
       guardianProfileId: guardianProfileId || null,
       email: parsed.data.email || null,
-      appOrigin: new URL(request.url).origin,
     });
     return Response.json(created, { status: 201 });
   } catch (error) {

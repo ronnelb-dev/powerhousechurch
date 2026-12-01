@@ -60,7 +60,7 @@ type UserRecord = {
   email: string | null;
   username?: string | null;
   phone: string | null;
-  isEmailVerified?: boolean;
+  mustChangePassword?: boolean;
   passwordHash: string;
   firstName: string;
   lastName: string;
@@ -171,14 +171,14 @@ export async function handleLoginSubmission(
     where: {
       isActive: true,
       OR: [
-        { email: identifier },
+        { email: identifier.toLowerCase() },
         { phone: identifier },
         { username: identifier.toLowerCase() },
       ],
     },
   });
 
-  if (!user || user.isEmailVerified === false) {
+  if (!user) {
     return { error: "Invalid credentials. Please try again." } satisfies LoginActionData;
   }
 
@@ -193,7 +193,7 @@ export async function handleLoginSubmission(
 
   const session = await deps.createSession(user.id);
 
-  return redirect("/portal/dashboard", {
+  return redirect(user.mustChangePassword ? "/auth/first-login-password" : "/portal/dashboard", {
     headers: { "Set-Cookie": session.cookie },
   });
 }

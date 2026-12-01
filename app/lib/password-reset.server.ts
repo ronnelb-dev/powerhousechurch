@@ -56,12 +56,7 @@ export async function resetPasswordWithToken(token: string, password: string) {
   await db.$transaction(async (tx) => {
     await tx.user.update({
       where: { id: validated.record.userId },
-      data: {
-        passwordHash,
-        ...(validated.record.purpose === "ACCOUNT_SETUP"
-          ? { isEmailVerified: true, emailVerifiedAt: new Date() }
-          : {}),
-      },
+      data: { passwordHash, mustChangePassword: false },
     });
 
     await tx.passwordResetToken.deleteMany({

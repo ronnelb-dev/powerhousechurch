@@ -41,12 +41,18 @@ export async function action({ request }: { request: Request }) {
       ],
     },
   });
-  if (
-    !user ||
-    !user.isEmailVerified ||
-    !(await verifyPassword(user.passwordHash, parsed.data.password))
-  ) {
+  if (!user || !(await verifyPassword(user.passwordHash, parsed.data.password))) {
     return Response.json({ error: "Invalid credentials." }, { status: 401 });
+  }
+
+  if (user.mustChangePassword) {
+    return Response.json(
+      {
+        error: "Change your starter password by signing in on the portal before using the API.",
+        code: "PASSWORD_CHANGE_REQUIRED",
+      },
+      { status: 403, headers: { "Cache-Control": "no-store" } },
+    );
   }
 
   const session = await lucia.createSession(user.id, {});

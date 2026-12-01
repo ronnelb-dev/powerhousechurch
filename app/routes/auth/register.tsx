@@ -22,7 +22,7 @@ export const meta: MetaFunction = () => [
 export async function loader({ request }: { request: Request }) {
   const { user } = await getSession(request);
   if (user) {
-    throw redirect("/portal/dashboard");
+    throw redirect(user.mustChangePassword ? "/auth/first-login-password" : "/portal/dashboard");
   }
   return null;
 }
